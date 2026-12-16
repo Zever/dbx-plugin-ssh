@@ -1,0 +1,214 @@
+name: Bastion stable releases
+
+on:
+  schedule:
+    - cron: '23 2 * * *'
+  workflow_dispatch:
+  push:
+    branches: [bastion]
+    paths-ignore: ['catalog/bastion.json']
+
+concurrency:
+  group: bastion-publish
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: '1'
+  PYTHONDONTWRITEBYTECODE: '1'
+  RUSTUP_TOOLCHAIN: '1.98.1'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: '2'
+  AWS_LC_SYS_PREBUILT_NASM: '1'
+
+jobs:
+  prepare:
+    if: github.repository == 'Zever/dbx-plugin-ssh' && github.ref == 'refs/heads/bastion'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      needed: ${{ steps.plan.outputs.needed }}
+      tree: ${{ steps.plan.outputs.tree }}
+      upstream: ${{ steps.plan.outputs.upstream }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: plan
+        name: Select stable upstream and prepare the merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/bastion/stable_sync.py --archive "$RUNNER_TEMP/candidate.tar.gz"
+      - if: steps.plan.outputs.needed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: candidate
+          path: ${{ runner.temp }}/candidate.tar.gz
+          retention-days: 2
+          if-no-files-found: error
+
+  frontend:
+    needs: prepare
+    if: needs.prepare.outputs.needed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: candidate
+          path: ${{ runner.temp }}
+      - run: tar -xzf "$RUNNER_TEMP/candidate.tar.gz"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+        with:
+          version: 11.24.0
+      - name: Check repository and form contracts
+        timeout-minutes: 5
+        run: |
+          python3 scripts/validate_repo.py
+          python3 scripts/check_vendor_lockstep.py
+          python3 scripts/verify_rdp_vendor_integrity.py --require-recorded-hashes
+          node scripts/connection-forms/verify.mjs
+          node scripts/mock_host_registry_check.mjs
+          python3 app/test/bastion_release.py
+      - working-directory: frontend
+        run: pnpm install --frozen-lockfile
+      - working-directory: frontend
+        run: pnpm typecheck
+        timeout-minutes: 5
+      - working-directory: frontend
+        run: pnpm test --maxWorkers=4
+        timeout-minutes: 5
+      - name: Test the workbench in headless Chrome
+        timeout-minutes: 5
+        run: |
+          mkdir -p "$RUNNER_TEMP/browser"
+          pnpm --dir "$RUNNER_TEMP/browser" add --ignore-scripts playwright-core@1.66.0
+          ln -s "$RUNNER_TEMP/browser/node_modules" node_modules
+          node app/test/bastion_ui.mjs
+      - working-directory: frontend
+        run: pnpm build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: web-ui
+          path: ui/index.html
+          if-no-files-found: error
+          retention-days: 2
+
+  backend:
+    needs: prepare
+    if: needs.prepare.outputs.needed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: candidate
+          path: ${{ runner.temp }}
+      - run: tar -xzf "$RUNNER_TEMP/candidate.tar.gz"
+      - run: sudo apt-get update && sudo apt-get install -y pkg-config libudev-dev
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt
+      - run: cargo fmt --check --manifest-path backend/Cargo.toml
+      - run: cargo test --locked --manifest-path backend/Cargo.toml --no-run
+      - run: cargo test --locked --manifest-path backend/Cargo.toml
+        timeout-minutes: 5
+
+  windows:
+    needs: [prepare, frontend]
+    runs-on: windows-2022
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: candidate
+          path: ${{ runner.temp }}
+      - run: tar.exe -xzf "$env:RUNNER_TEMP/candidate.tar.gz"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: web-ui
+          path: ui
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+        with:
+          version: 11.24.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+      - name: Build Windows x64 with the vendored SDK
+        run: |
+          $tools = Join-Path $env:RUNNER_TEMP 'packager'
+          New-Item -ItemType Directory -Force -Path $tools > $null
+          pnpm --dir $tools add --ignore-scripts @dbx-app/plugin-cli@0.1.11
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:DBX_PLUGIN_SDK_ROOT = Join-Path $env:RUNNER_TEMP 'vendored'
+          $sdk = Join-Path $env:DBX_PLUGIN_SDK_ROOT 'plugins/sdk'
+          New-Item -ItemType Directory -Force -Path $sdk > $null
+          Copy-Item -LiteralPath 'shared/sdk/rust' -Destination $sdk -Recurse
+          Copy-Item -LiteralPath "$tools/node_modules/@dbx-app/plugin-cli/sdk-root/plugins/sdk/go" -Destination $sdk -Recurse
+          & "$tools/node_modules/.bin/dbx-plugin.cmd" package .
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/verify_packaged_sdk.py
+      - name: Test the actual packaged executable against a local SSH gateway
+        timeout-minutes: 5
+        run: |
+          python -m pip install --disable-pip-version-check asyncssh==2.24.2
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $candidate = Get-ChildItem -LiteralPath dist -Filter '*.dbxp'
+          $unpack = Join-Path $env:RUNNER_TEMP 'unpacked'
+          [System.IO.Compression.ZipFile]::ExtractToDirectory($candidate.FullName, $unpack)
+          $env:DBX_PLUGIN_SIDECAR = Join-Path $unpack 'bin/windows-x64/dbx-plugin-ssh.exe'
+          python app/test/bastion_smoke.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: windows
+          path: dist/*.dbxp
+          retention-days: 2
+          if-no-files-found: error
+
+  publish:
+    needs: [prepare, backend, windows]
+    if: success() && github.repository == 'Zever/dbx-plugin-ssh' && github.ref == 'refs/heads/bastion' && needs.prepare.outputs.needed == 'true'
+    environment: bastion-signing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      TESTED_TREE: ${{ needs.prepare.outputs.tree }}
+      UPSTREAM: ${{ needs.prepare.outputs.upstream }}
+      STABLE_TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: windows
+          path: ${{ runner.temp }}/unsigned
+      - name: Recreate and compare the tested tree
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/bastion/stable_sync.py --expected-tree "$TESTED_TREE"
+      - name: Validate and sign the reviewed package
+        env:
+          DBX_BASTION_ED25519: ${{ secrets.DBX_BASTION_ED25519 }}
+        run: python3 -I scripts/bastion/package.py "$RUNNER_TEMP/unsigned" "$RUNNER_TEMP/signed" "$STABLE_TAG"
+      - name: Publish release and update the DBX catalog
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/bastion/publish.py "$RUNNER_TEMP/signed" "$TESTED_TREE" "$UPSTREAM"
