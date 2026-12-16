@@ -13,6 +13,7 @@ impl SshRuntime {
             }
         }
         let session = self.session(session_id).await?;
+        session.require_auxiliary_channel()?;
         let snapshot = exec::collect_metrics(&session.handle).await?;
         self.store_metrics_snapshot(session_id, &snapshot);
         // Trend-history ring: one row per fresh collection, keyed by
@@ -28,6 +29,7 @@ impl SshRuntime {
     /// server-capped). Read-only commands only.
     pub async fn processes_list(&self, session_id: &str) -> Result<Value, String> {
         let session = self.session(session_id).await?;
+        session.require_auxiliary_channel()?;
         metrics::collect_process_list(&session.handle).await
     }
 
@@ -42,6 +44,7 @@ impl SshRuntime {
     ) -> Result<Value, String> {
         self.ensure_writable(session_id).await?;
         let session = self.session(session_id).await?;
+        session.require_auxiliary_channel()?;
         metrics::kill_process(&session.handle, pid, signal).await?;
         Ok(json!({ "success": true, "pid": pid }))
     }

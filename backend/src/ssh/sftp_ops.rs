@@ -261,6 +261,7 @@ impl SshRuntime {
     /// 打开一条独立 sftp 子系统通道并跑裸包客户端（严格串行请求/响应）。
     pub(crate) async fn raw_sftp_client(&self, session_id: &str) -> Result<RawSftpClient, String> {
         let session = self.session(session_id).await?;
+        session.require_auxiliary_channel()?;
         let channel = session
             .handle
             .channel_open_session()
@@ -580,6 +581,7 @@ impl SshRuntime {
     /// Read-only, so it stays available on read-only connections.
     pub async fn sftp_disk_usage(&self, session_id: &str, path: &str) -> Result<Value, String> {
         let session = self.session(session_id).await?;
+        session.require_auxiliary_channel()?;
         let path = normalize_remote_path(path)?;
         let command = format!("df -kP {}", exec::shell_quote(&path));
         // Plugin-internal plumbing: no client setEnv, keeping the df output

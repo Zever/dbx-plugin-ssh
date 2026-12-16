@@ -4076,9 +4076,8 @@ fn stored_connection_from_arguments(arguments: &Value) -> Result<StoredConnectio
     Ok(StoredConnection {
         sudo_whitelist: Vec::new(),
         id: connection_pool_id(arguments),
-        // Inline MCP dials carry no display name.
+        // Inline MCP dials have no saved connection metadata.
         name: None,
-        // Inline MCP dials have no connection form, so no remark either.
         note: String::new(),
         host: host.to_string(),
         port,
@@ -4103,10 +4102,11 @@ fn stored_connection_from_arguments(arguments: &Value) -> Result<StoredConnectio
         connect_timeout_secs: connect_timeout.unwrap_or(30).max(1),
         connect_timeout_explicit: connect_timeout.is_some(),
         keepalive_interval_secs: 30,
-        // MCP drives exec channels, never the user's interactive PTY —
-        // activity injection doesn't apply here.
+        // Inline MCP dials have no interactive terminal.
         terminal_keepalive_secs: 0,
         disable_auto_input: false,
+        bastion_mode: false,
+        bastion_sftp_directory: String::new(),
         read_only: false,
         allow_read_only_sudo: false,
         sudo_password: arguments

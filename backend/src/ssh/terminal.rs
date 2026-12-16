@@ -337,6 +337,8 @@ impl SshRuntime {
         let replay = self
             .replay_terminal(&session_id, after_sequence, emitter)
             .await?;
+        let session = self.session(&session_id).await?;
+        let bastion = session.bastion.as_ref();
         Ok(json!({
             "sessionId": session_id,
             "connectionId": connection_id,
@@ -344,6 +346,9 @@ impl SshRuntime {
             "connected": true,
             "sequence": replay.get("tailSequence").and_then(Value::as_u64).unwrap_or(0),
             "replay": replay,
+            "bastionMode": bastion.is_some(),
+            "bastionSftpDirectory": bastion.map_or("", |b| b.directory.as_str()),
+            "directoryTrackingSupported": bastion.is_none(),
             "chunkSize": TRANSFER_CHUNK_SIZE
         }))
     }
@@ -404,7 +409,9 @@ impl SshRuntime {
         sessions
             .values()
             .find(|entry| {
-                entry.connection_id == connection_id && entry.connected.load(Ordering::Acquire)
+                entry.connection_id == connection_id
+                    && entry.bastion.is_none()
+                    && entry.connected.load(Ordering::Acquire)
             })
             .map(|entry| Arc::clone(&entry.handle))
     }

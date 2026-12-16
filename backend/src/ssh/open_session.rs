@@ -1,32 +1,5 @@
+use super::terminal_batch::{flush_terminal_output, queue_terminal_output};
 use super::*;
-
-/// Publish every queued output chunk now. Called before state frames, control
-/// actions and channel teardown so nothing can overtake buffered PTY bytes.
-async fn flush_terminal_output(
-    batch: &mut TerminalOutputBatch,
-    session_id: &str,
-    replay: &Arc<AsyncMutex<ReplayBuffer>>,
-    emitter: &PluginEmitter,
-) {
-    if let Some(ready) = batch.flush() {
-        publish_terminal(session_id, ready.stream, ready.data, replay, emitter).await;
-    }
-}
-
-/// Feed one PTY chunk through the coalescer; the returned batches (stream
-/// switch and/or size cap, never a split fragment) publish in order.
-async fn queue_terminal_output(
-    batch: &mut TerminalOutputBatch,
-    session_id: &str,
-    stream: TerminalStream,
-    data: Vec<u8>,
-    replay: &Arc<AsyncMutex<ReplayBuffer>>,
-    emitter: &PluginEmitter,
-) {
-    for ready in batch.push(stream, data, Instant::now()) {
-        publish_terminal(session_id, ready.stream, ready.data, replay, emitter).await;
-    }
-}
 
 impl SshRuntime {
     pub(super) async fn open_session_timed(
@@ -45,16 +18,24 @@ impl SshRuntime {
             .map(|command| spawn_exec_payload(&command));
         let connection_id = request.connection_id.as_str();
         let workbench_id = request.workbench_id.as_str();
-        let reuse_authenticated_transport = request.reuse_authenticated_transport;
         let cols = request.cols;
         let rows = request.rows;
-        let connection = self
+        let mut connection = self
             .connections
             .read()
             .map_err(|_| "Connection registry is poisoned".to_string())?
             .get(connection_id)
             .cloned()
             .ok_or("Connection is not active; reopen it from DBX")?;
+        if connection.bastion_mode {
+            if spawn_exec.is_some() {
+                return Err("Bastion mode only supports interactive shells".to_string());
+            }
+            connection.remote_command.clear();
+            connection.set_env.clear();
+        }
+        let reuse_authenticated_transport =
+            request.reuse_authenticated_transport && !connection.bastion_mode;
         // A copied workbench gets its own PTY channel, replay buffer and
         // terminal task, but deliberately shares the already authenticated
         // SSH transport. This avoids replaying an MFA challenge without ever
@@ -69,6 +50,7 @@ impl SshRuntime {
                     .get(source_session_id)
                     .filter(|entry| {
                         entry.connection_id == connection_id
+                            && entry.bastion.is_none()
                             && entry.connected.load(Ordering::Acquire)
                     })
                     .cloned()
@@ -79,6 +61,7 @@ impl SshRuntime {
                     .values()
                     .filter(|entry| {
                         entry.connection_id == connection_id
+                            && entry.bastion.is_none()
                             && entry.connected.load(Ordering::Acquire)
                     })
                     .min_by_key(|entry| entry.created_seq)
@@ -150,7 +133,7 @@ impl SshRuntime {
             };
         let terminal = async {
             let remote_shell = RemoteShell::Unknown;
-            let directory_tracking_supported = true;
+            let directory_tracking_supported = !connection.bastion_mode;
             // #326：shell 探测与终端 channel 同时起步（shell_probe.rs）。
             // #108：禁用自动键入的连接不探测 shell（探测结果只用于装 hook）。
             let (opened, probe) = open_terminal_channel_with_probe(
@@ -175,7 +158,7 @@ impl SshRuntime {
             exec::apply_connection_env(&mut channel, &connection.set_env).await?;
             // X11 forwarding (OpenSSH -X parity): gated on the connection-scoped
             // preference; a refused request only disables X11, never the shell.
-            if crate::x11::enabled_from(&self.data_dir) {
+            if !connection.bastion_mode && crate::x11::enabled_from(&self.data_dir) {
                 match crate::x11::arm_session() {
                     Ok(cookie_hex) => {
                         if let Err(error) = channel
@@ -262,6 +245,15 @@ impl SshRuntime {
             triggers: Arc::new(Mutex::new(None)),
             terminal_tx,
             replay: replay.clone(),
+            bastion: connection.bastion_mode.then(|| BastionContext {
+                directory: connection.bastion_sftp_directory.clone(),
+                endpoint: ConnectionEndpoint {
+                    host: connection.host.clone(),
+                    port: connection.port,
+                    username: connection.username.clone(),
+                },
+                emitter: emitter.clone(),
+            }),
             sftp: AsyncMutex::new(None),
             sftp_ledger: Mutex::new(None),
             agent_recorder: Arc::new(Mutex::new(None)),
@@ -1052,6 +1044,9 @@ impl SshRuntime {
             if let Some(removed) = removed {
                 removed.transport_lease.release().await;
             }
+            if entry.bastion.is_some() {
+                entry.close_sftp_link().await;
+            }
             // 会话消失也要清传输登记（upload/download 表项、.part/spool 暂存、
             // metrics 缓存等）：它们此前只在 close_session 清——网络自发断开
             // 路径漏掉，表项与暂存文件会一直挂到 sidecar 退出。
@@ -1113,6 +1108,8 @@ impl SshRuntime {
             "connected": true,
             "sequence": 0,
             "chunkSize": TRANSFER_CHUNK_SIZE,
+            "bastionMode": connection.bastion_mode,
+            "bastionSftpDirectory": connection.bastion_sftp_directory,
             "directoryTrackingSupported": directory_tracking_supported
         }))
     }

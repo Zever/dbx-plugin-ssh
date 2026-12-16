@@ -1,5 +1,7 @@
 # SSH/SFTP 特性能力清单
 
+本地开发版 `0.7.23-bastion.1` 新增按连接启用的堡垒机兼容模式。交互终端与按需建立的 SFTP 使用独立 SSH 连接，沿用 DBX 的凭据存储和主机密钥校验。可设置 SFTP 起始目录。回归用例在 `app/test/bastion_smoke.py` 与 `app/test/bastion_ui.mjs`。此模式仅支持服务端开放的标准 SFTP，无 SCP 回退。
+
 插件现状：`backend/src/main.rs` 方法表（**184 个分发方法臂、185 个方法名**——`ssh/host-key/resolve`
 与 `connection/challenge/resolve` 共用一臂（main.rs:792），含 sftp/copy、sftp/move、ssh/host-key/check、
 keys/discover/options，以及 watch/*、sftp/download/tree/start、sudo/download/*、rdp/*、serial/* 等

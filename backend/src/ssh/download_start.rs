@@ -98,6 +98,7 @@ impl SshRuntime {
         // 压缩任务的分块读本地解压流，不支持断点拼接，续传一律回落普通管
         // 线（前端按响应 compression 字段走既有语义）。只读连接与 latin-1
         // 车道强制 None：前者远端 gzip 要写临时件，后者用户路径不进 shell。
+        let compat = self.serial_sftp(session_id).await?;
         let compression = if offset > 0 {
             CompressionMode::None
         } else {
@@ -179,7 +180,7 @@ impl SshRuntime {
                 size,
                 threshold_mib: crate::preferences::transfer_multistream_min_mib(&self.data_dir),
                 throttle_enabled: throttle.enabled(),
-                compat_mode: crate::preferences::sftp_compat_mode(&self.data_dir),
+                compat_mode: compat,
                 eligible: compression == CompressionMode::None
                     && !(latin1 && sftp_name::has_wire_escapes(&remote_path)),
             });
@@ -189,7 +190,7 @@ impl SshRuntime {
             size,
             compression,
             throttle.enabled(),
-            crate::preferences::sftp_compat_mode(&self.data_dir),
+            compat,
             latin1 && sftp_name::has_wire_escapes(&remote_path),
         )
         .then(|| DownloadLanes::start(self, session_id, &remote_path, size, offset));

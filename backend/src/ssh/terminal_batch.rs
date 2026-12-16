@@ -25,7 +25,36 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
+use super::{publish_terminal, Arc, AsyncMutex, PluginEmitter, ReplayBuffer};
 use crate::model::TerminalStream;
+
+/// Publish every queued output chunk now. Called before state frames, control
+/// actions and channel teardown so nothing can overtake buffered PTY bytes.
+pub(super) async fn flush_terminal_output(
+    batch: &mut TerminalOutputBatch,
+    session_id: &str,
+    replay: &Arc<AsyncMutex<ReplayBuffer>>,
+    emitter: &PluginEmitter,
+) {
+    if let Some(ready) = batch.flush() {
+        publish_terminal(session_id, ready.stream, ready.data, replay, emitter).await;
+    }
+}
+
+/// Feed one PTY chunk through the coalescer; the returned batches (stream
+/// switch and/or size cap, never a split fragment) publish in order.
+pub(super) async fn queue_terminal_output(
+    batch: &mut TerminalOutputBatch,
+    session_id: &str,
+    stream: TerminalStream,
+    data: Vec<u8>,
+    replay: &Arc<AsyncMutex<ReplayBuffer>>,
+    emitter: &PluginEmitter,
+) {
+    for ready in batch.push(stream, data, Instant::now()) {
+        publish_terminal(session_id, ready.stream, ready.data, replay, emitter).await;
+    }
+}
 
 /// Coalesce at most this many bytes into one wire frame. Exceeding it flushes
 /// the pending batch; the fragment that crossed the line stays whole.

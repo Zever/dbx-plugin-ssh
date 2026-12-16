@@ -104,76 +104,8 @@ impl SudoSource {
     }
 }
 
-/// Logical connection identity plus the host-provided runtime dial target.
-/// Non-SSH saved connections use this small lifecycle shape instead of the
-/// SSH credential parser; the logical endpoint remains the UI identity while
-/// TCP traffic always targets `runtime_host:runtime_port`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RuntimeEndpoint {
-    pub connection_id: String,
-    pub protocol: String,
-    pub host: String,
-    pub port: u16,
-    pub runtime_host: String,
-    pub runtime_port: u16,
-}
-
-impl RuntimeEndpoint {
-    pub fn from_lifecycle_params(params: &Value) -> Result<Self, String> {
-        let connection = params
-            .get("connection")
-            .and_then(Value::as_object)
-            .ok_or("Missing connection payload")?;
-        let connection_id = string_field(connection, "id")?;
-        let protocol = optional_string(
-            connection.get("external_config").and_then(Value::as_object),
-            "protocol",
-        );
-        // 串口为本机设备，无 TCP 语义（连接表单对 serial 隐藏 host/port），跳过 TCP 端点强校验。
-        if protocol == "serial" {
-            return Ok(Self {
-                connection_id,
-                protocol,
-                host: String::new(),
-                port: 0,
-                runtime_host: String::new(),
-                runtime_port: 0,
-            });
-        }
-        let host = validate_host_field(string_field(connection, "host")?)?;
-        let port = connection
-            .get("port")
-            .and_then(Value::as_u64)
-            .and_then(|value| u16::try_from(value).ok())
-            .filter(|value| *value > 0)
-            .ok_or("Connection port must be between 1 and 65535")?;
-        let runtime = params.get("runtime").and_then(Value::as_object);
-        let runtime_host = optional_string(runtime, "host");
-        let runtime_port = runtime
-            .and_then(|value| value.get("port"))
-            .and_then(Value::as_u64)
-            .and_then(|value| u16::try_from(value).ok())
-            .filter(|value| *value > 0)
-            .unwrap_or(port);
-        Ok(Self {
-            connection_id,
-            protocol: match protocol.as_str() {
-                // M32-B：rdp 连接记录与 telnet/vnc 同走非 SSH 生命周期
-                // （test 探测 / connect 直通），不进 SSH 凭据解析。
-                "telnet" | "vnc" | "rdp" => protocol,
-                _ => "ssh".to_string(),
-            },
-            host: host.clone(),
-            port,
-            runtime_host: if runtime_host.is_empty() {
-                host
-            } else {
-                runtime_host
-            },
-            runtime_port,
-        })
-    }
-}
+mod endpoint;
+pub use endpoint::RuntimeEndpoint;
 
 #[derive(Debug, Clone)]
 pub struct StoredConnection {
@@ -228,6 +160,9 @@ pub struct StoredConnection {
     /// Only the user's own keystrokes reach the remote. Login-time
     /// authentication (including keyboard-interactive MFA) is unaffected.
     pub disable_auto_input: bool,
+    /// Use an interactive shell only. SFTP authenticates on its own transport.
+    pub bastion_mode: bool,
+    pub bastion_sftp_directory: String,
     pub read_only: bool,
     /// Read-only connections keep Quick Sudo off unless this per-connection
     /// switch is on. When on, a sudo prompt typed in the terminal (or an
@@ -413,6 +348,8 @@ impl JumpHost {
             // keepalive either.
             terminal_keepalive_secs: 0,
             disable_auto_input: false,
+            bastion_mode: false,
+            bastion_sftp_directory: String::new(),
             read_only: false,
             allow_read_only_sudo: false,
             sudo_password: String::new(),
@@ -523,6 +460,25 @@ impl StoredConnection {
         let password_prompt_hint = optional_string(external_config, "password_prompt_hint");
         let totp_prompt_hint = optional_string(external_config, "totp_prompt_hint");
         let auth_flow_mode = optional_string(external_config, "auth_flow_mode");
+        let bastion_mode = match external_config.and_then(|c| c.get("bastion_mode")) {
+            Some(Value::Bool(enabled)) => *enabled && protocol == "ssh",
+            None | Some(Value::Null) => false,
+            _ => return Err("bastion_mode must be a boolean".to_string()),
+        };
+        let bastion_sftp_directory = if bastion_mode {
+            match external_config.and_then(|c| c.get("bastion_sftp_directory")) {
+                None | Some(Value::Null) => String::new(),
+                Some(Value::String(path)) if path.is_empty() => String::new(),
+                Some(Value::String(path))
+                    if path.starts_with('/') && !path.contains(char::is_control) =>
+                {
+                    normalize_remote_path(path)?
+                }
+                _ => return Err("SFTP start directory must be an absolute remote path".to_string()),
+            }
+        } else {
+            String::new()
+        };
         // 会话特性两件套（camelCase 为主；snake_case 别名兼容手改配置/历史
         // 草稿）。setEnv 严格校验，非法条目让连接直接失败（宁可连不上也
         // 不错配）；remoteCommand trim 后非空才生效。
@@ -700,10 +656,13 @@ impl StoredConnection {
             terminal_keepalive_secs: clamp_terminal_keepalive(
                 config_u64(external_config, connection, "terminal_keepalive_secs").unwrap_or(0),
             ),
-            disable_auto_input: external_config
-                .and_then(|config| config.get("disable_auto_input"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+            bastion_mode,
+            bastion_sftp_directory,
+            disable_auto_input: bastion_mode
+                || external_config
+                    .and_then(|config| config.get("disable_auto_input"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
             // 只读门禁收敛：连接表单 read_only（插件特定配置项）∥ 宿主标准
             // read_only（ConnectionConfig 通用设置）。
             read_only: external_config
@@ -1374,6 +1333,8 @@ mod tests {
             "totp_secret",
             "totp_prompt_hint",
             "password_prompt_hint",
+            "bastion_mode",
+            "bastion_sftp_directory",
             "advanced_options",
             "read_only",
             "allow_read_only_sudo",
@@ -3294,6 +3255,8 @@ mod manifest_contract_tests {
             "note",
             "private_key_path",
             "agent_socket",
+            "bastion_mode",
+            "bastion_sftp_directory",
             "advanced_options",
             "connect_timeout_secs",
             "keepalive_interval_secs",
@@ -3456,6 +3419,8 @@ mod manifest_contract_tests {
             ("keepalive_interval_secs", Value::from(30)),
             ("terminal_keepalive_secs", Value::from(0)),
             ("disable_auto_input", Value::from(false)),
+            ("bastion_mode", Value::from(false)),
+            ("bastion_sftp_directory", Value::from("")),
             ("triggers_enabled", Value::from(false)),
             ("sudo_source", Value::from("custom")),
             ("sudo_use_pty", Value::from(false)),

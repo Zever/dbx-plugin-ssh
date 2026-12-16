@@ -101,6 +101,7 @@ impl SshRuntime {
         read_only_sudo_confirmed: bool,
     ) -> Result<Value, String> {
         let session = self.session(session_id).await?;
+        session.require_auxiliary_channel()?;
         let timeout = Duration::from_secs(
             timeout_secs
                 .unwrap_or(if sudo {

@@ -1,5 +1,13 @@
 # SSH/SFTP 插件协议
 
+## 堡垒机兼容模式（本地开发版）
+
+SSH 表单的 `external_config.bastion_mode` 是布尔值，默认关闭。开启后，`bastion_sftp_directory` 可指定 SFTP 首次列目录的远端绝对路径。空值表示 SFTP 主目录。普通连接忽略这个路径。相对路径、控制字符和错误的字段类型会被拒绝。密码仍通过 DBX 原有的 `password` 绑定传给后端，前端只传连接或会话标识。
+
+`ssh/session/open` 与 `ssh/session/attach` 增加 `bastionMode` 和 `bastionSftpDirectory`。兼容模式下 `directoryTrackingSupported` 为 false。下文普通 SSH 的启动命令、环境注入、自动提权、监控、远端历史和目录跟随在这种会话中停用。新开终端单独认证，拒绝命令会话。远端退出后工作台保留输出。
+
+首次文件操作按原连接的运行时地址、认证和主机密钥校验流程建立独立连接，只申请 SFTP 子系统。每个终端会话复用自己的文件连接，文件操作使用串行兼容路径。关闭会话时释放该连接和跳板链。SFTP 认证或子系统被拒时不会改用终端执行命令。若服务器需要动态验证，文件连接可能需要再次验证。
+
 ## 生命周期与状态隔离
 
 Sidecar 是插件级共享进程，所有状态都必须以 `connectionId`、`sessionId` 或 `taskId` 为键。`connection/connect` 只接收并缓存宿主注入的连接配置；`connection/disconnect` 会关闭该连接下的终端、SFTP 子系统和传输任务。工作台不会接收密码字段。

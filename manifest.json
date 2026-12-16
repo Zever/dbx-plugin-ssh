@@ -3,7 +3,7 @@
   "manifest_version": 1,
   "id": "io.dbx.ssh",
   "name": "SSH",
-  "version": "0.7.22",
+  "version": "0.7.23-bastion.1",
   "publisher": "jinpy",
   "description": "A secure terminal for interactive sessions, SFTP file transfer, remote commands, and guarded server operations.",
   "source": "https://github.com/jinpy666/dbx-plugin-ssh",
@@ -643,6 +643,29 @@
             ]
           },
           "description": "Optional text for recognizing password prompts. OTP wording belongs in the OTP prompt field above — a hint filled here only ever matches password prompts."
+        },
+        {
+          "key": "bastion_mode",
+          "label": "Bastion compatibility mode",
+          "type": "boolean",
+          "binding": "config",
+          "default": false,
+          "description": "Keep the terminal on its own SSH connection. Open the file panel to start a separate SFTP connection using the same login. Automatic commands and monitoring are off.",
+          "visible_when": { "field": "protocol", "one_of": ["ssh"] }
+        },
+        {
+          "key": "bastion_sftp_directory",
+          "label": "SFTP start directory",
+          "type": "text",
+          "binding": "config",
+          "default": "",
+          "description": "Optional absolute remote path. Leave blank to use the SFTP home directory.",
+          "visible_when": {
+            "all_of": [
+              { "field": "protocol", "one_of": ["ssh"] },
+              { "field": "bastion_mode", "one_of": ["true"] }
+            ]
+          }
         },
         {
           "key": "advanced_options",
@@ -2155,6 +2178,14 @@
               "label": "Activar respuestas automáticas",
               "description": "Activa reglas Expect de tssh/JSON. Desactivado por defecto; las reglas guardadas permanecen inactivas."
             },
+            "bastion_mode": {
+              "label": "Compatibilidad con bastiones",
+              "description": "La terminal usa una conexión SSH exclusiva. Al abrir el panel de archivos se inicia otra conexión SFTP con las mismas credenciales. Sin comandos automáticos ni monitorización."
+            },
+            "bastion_sftp_directory": {
+              "label": "Directorio inicial SFTP",
+              "description": "Ruta remota absoluta opcional. Déjela vacía para usar el directorio personal."
+            },
             "advanced_options": {
               "label": "Mostrar opciones avanzadas",
               "description": "Muestra los ajustes menos usados: tiempos de espera, keepalive, entorno, respuestas automáticas y solo lectura. Desactivado por defecto."
@@ -2534,6 +2565,14 @@
             "triggers_enabled": {
               "label": "Abilita risposte automatiche",
               "description": "Abilita regole Expect tssh/JSON. Disattivato per impostazione predefinita; le regole salvate restano inattive."
+            },
+            "bastion_mode": {
+              "label": "Compatibilità bastion host",
+              "description": "Il terminale usa una connessione SSH dedicata. Il pannello file apre una connessione SFTP separata con le stesse credenziali. Comandi automatici e monitoraggio disattivati."
+            },
+            "bastion_sftp_directory": {
+              "label": "Cartella iniziale SFTP",
+              "description": "Percorso remoto assoluto facoltativo. Lasciare vuoto per la cartella personale."
             },
             "advanced_options": {
               "label": "Mostra opzioni avanzate",
@@ -2915,6 +2954,14 @@
               "label": "自動応答を有効化",
               "description": "tssh/JSON Expect ルールを有効にします。既定はオフで、保存済みルールも実行しません。"
             },
+            "bastion_mode": {
+              "label": "踏み台サーバー互換モード",
+              "description": "端末は専用の SSH 接続を使用します。ファイルパネルを開くと同じ認証情報で別の SFTP 接続を開始します。自動コマンドと監視は無効になります。"
+            },
+            "bastion_sftp_directory": {
+              "label": "SFTP 開始ディレクトリ",
+              "description": "リモートの絶対パスを指定します。空欄の場合はホームディレクトリを使用します。"
+            },
             "advanced_options": {
               "label": "詳細オプションを表示",
               "description": "タイムアウト・keepalive・環境変数・自動応答・読み取り専用などの詳細設定を表示します。既定はオフです。"
@@ -3294,6 +3341,14 @@
             "triggers_enabled": {
               "label": "Ativar respostas automáticas",
               "description": "Ativa regras Expect de tssh/JSON. Desativado por padrão; regras salvas ficam inativas."
+            },
+            "bastion_mode": {
+              "label": "Compatibilidade com bastião",
+              "description": "O terminal usa uma conexão SSH exclusiva. O painel de arquivos inicia outra conexão SFTP com as mesmas credenciais. Comandos automáticos e monitoramento ficam desativados."
+            },
+            "bastion_sftp_directory": {
+              "label": "Diretório inicial do SFTP",
+              "description": "Caminho remoto absoluto opcional. Deixe em branco para usar o diretório pessoal."
             },
             "advanced_options": {
               "label": "Mostrar opções avançadas",
@@ -3675,6 +3730,14 @@
               "label": "启用自动应答",
               "description": "启用 tssh/JSON Expect 规则。默认关闭，已保存规则不会运行。"
             },
+            "bastion_mode": {
+              "label": "堡垒机兼容模式",
+              "description": "终端独占一条 SSH 连接。打开文件面板时使用相同账号单独连接 SFTP。停用自动命令、目录跟随和监控。"
+            },
+            "bastion_sftp_directory": {
+              "label": "SFTP 起始目录",
+              "description": "可选，填写远端绝对路径。留空时打开 SFTP 主目录。"
+            },
             "advanced_options": {
               "label": "显示高级选项",
               "description": "显示超时、保活、环境变量、自动应答与只读等进阶设置，默认关闭。"
@@ -4054,6 +4117,14 @@
             "triggers_enabled": {
               "label": "啟用自動回應",
               "description": "啟用 tssh/JSON Expect 規則。預設關閉，已儲存規則不會執行。"
+            },
+            "bastion_mode": {
+              "label": "堡壘機相容模式",
+              "description": "終端機獨佔一條 SSH 連線。開啟檔案面板時使用相同帳號另行連線至 SFTP。停用自動命令、目錄跟隨和監控。"
+            },
+            "bastion_sftp_directory": {
+              "label": "SFTP 起始目錄",
+              "description": "選填，請輸入遠端絕對路徑。留空時開啟 SFTP 家目錄。"
             },
             "advanced_options": {
               "label": "顯示進階選項",

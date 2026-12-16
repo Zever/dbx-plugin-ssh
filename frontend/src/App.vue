@@ -324,7 +324,8 @@ import { useAgentTerminalMode } from "./composables/useAgentTerminalMode";
 import { useAlertTriage } from "./composables/useAlertTriage";
 import { type TransferHistoryEntry } from "./lib/transferHistory";
 import { useTransferHistory } from "./composables/useTransferHistory";
-import { resolveSftpPaneOpen, sanitizeSftpPaneDefaultOpen, resolveDirectoryFollow, sanitizeDirectoryFollowPref, sanitizeSftpAutoConnectPref, shouldLazyLoadSftpListing, sanitizeWorkbenchLayoutPrefs, type SshWorkbenchPaneOrder } from "./lib/workbenchLayout";
+import { useSftpPreferences } from "./composables/useSftpPreferences";
+import { resolveSftpPaneOpen, resolveDirectoryFollow, shouldLazyLoadSftpListing, sanitizeWorkbenchLayoutPrefs, type SshWorkbenchPaneOrder } from "./lib/workbenchLayout";
 import { pickLiveSessionForReattach, pickProtocolSessionForReattach, type SessionSummary } from "./lib/sessionRestore";
 import { toolbarTintStyle } from "./lib/toolbarTint";
 import { createGhostClickGuard } from "./lib/ghostClickGuard";
@@ -482,6 +483,8 @@ interface SessionInfo {
   sequence: number;
   chunkSize: number;
   directoryTrackingSupported?: boolean;
+  bastionMode?: boolean;
+  bastionSftpDirectory?: string;
   replay?: ReplayResult;
 }
 
@@ -640,19 +643,11 @@ const COMMAND_HISTORY_KEY = "ssh-command-history";
 const COMMAND_HISTORY_TIMES_KEY = "ssh-command-history-times";
 const COMMAND_HISTORY_META_KEY = "ssh-command-history-meta";
 // 终端字号/字体族键移入 lib/terminalFont.ts（issue #31 字体单独设置）统一管理。
-// SFTP 面板默认打开偏好：pluginStore 全局持久化（"false" = 新工作台仅终端）。
-const SFTP_PANE_OPEN_KEY = "ssh-sftp-pane-open";
 // 跨重启的布局/视图全局偏好（issue #178）：单键 JSON，记录最近一次的
 // paneOrder / splitRatio / SFTP 面板开合 / 列显隐与列宽 / 显示隐藏文件 / 排序。
 // writeWorkbenchState 写穿（persistState 防抖统一触发），restoreUiState 启动
 // 水合为新工作台初始值；workbenchState 会话恢复字段存在时仍优先覆盖。
 const WORKBENCH_LAYOUT_KEY = "ssh-workbench-layout";
-// 目录跟随全局偏好：pluginStore 持久化（"true" = 新工作台初始即开启；per-tab
-// 的 workbenchState.followDirectory 仍优先，恢复的 tab 不被全局值覆盖）。
-const FOLLOW_DIRECTORY_KEY = "ssh-follow-directory";
-// SFTP 自动连接偏好：pluginStore 持久化（"false" = 连接成功后不自动加载
-// SFTP 目录；服务端未开 SFTP 时避免每次连接弹错误横幅，issue #179）。
-const SFTP_AUTO_CONNECT_KEY = "ssh-sftp-auto-connect";
 const DOWNLOAD_DIR_KEY = "ssh-download-directory";
 // 是否默认下载到「下载保存目录」（默认开）；关闭则每次下载打开目录选择窗口。
 const DOWNLOAD_USE_DEFAULT_KEY = "ssh-download-use-default-dir";
@@ -821,6 +816,7 @@ const noticeActions = ref<Array<{ label: string; run: () => void }>>([]);
 const noticeOpen = ref(false);
 const noticeKey = ref(0);
 const session = ref<SessionInfo>();
+const bastionMode = computed(() => session.value?.bastionMode === true);
 const currentPath = ref("/");
 const entries = shallowRef<SftpEntry[]>([]);
 const selectedPath = ref("");
@@ -835,12 +831,14 @@ const paneOrder = ref<SshWorkbenchPaneOrder>("terminal-left");
 const paneDirection = ref<PaneDirectionPref>("auto");
 // SFTP 面板可见性：每个工作台即时开关（写入 workbenchState）；
 // 新工作台的初始值取全局"默认打开"偏好（pluginStore）。
-const sftpPaneOpen = ref(loadSftpPaneDefaultOpen());
-const sftpPaneDefaultOpen = ref(loadSftpPaneDefaultOpen());
+const {
+  sftpPaneDefaultOpen, sftpAutoConnect, toggleSftpPaneDefaultOpen, toggleSftpAutoConnect,
+  loadDirectoryFollowPref, persistDirectoryFollowPref,
+} = useSftpPreferences();
+const sftpPaneOpen = ref(sftpPaneDefaultOpen.value);
 // 本会话是否已成功加载过 SFTP 目录：自动连接关闭时，手动打开面板的瞬间
 // 据此惰性补载（每会话一次，断开重置）。
 const sftpListingLoaded = ref(false);
-const sftpAutoConnect = ref(loadSftpAutoConnect());
 // sftp/home 探测结果：quick tab 置顶展示（获取失败时该项隐藏）。
 const sftpHomePath = ref("");
 // 终端行为偏好（对标 Tabby「Terminal」页）：右键语义、剪贴板、响铃、渲染细项，
@@ -2212,6 +2210,13 @@ function restoreUiState() {
 }
 
 function writeWorkbenchState() {
+  // Keep the isolated layout out of the shared SSH layout preferences.
+  if (bastionMode.value) {
+    return window.dbxPlugin.workbenchState?.set({
+      sessionId: session.value?.sessionId,
+      terminalSequence: lastSequence,
+    }).catch(() => undefined);
+  }
   // 布局镜像不再持久化 SFTP 路径：它是跨工作台共用的单键，路径会被「最后浏览
   // 的那台主机」覆盖，恢复时必然串到别的连接（SFTP 面板现在固定从主目录开始）。
   const uiMirror = {
@@ -4806,8 +4811,7 @@ async function openSession(forceNew = false, bootRestore = false, isRetry = fals
     const requestedMatches = info.sessionId === requestedSessionId;
     markSessionTransportOpenSucceeded(transportReuseState, info.sessionId);
     activeTerminalSessionId = info.sessionId;
-    session.value = info;
-    directoryTrackingSupported.value = info.directoryTrackingSupported ?? true;
+    bindTerminalSession(info);
     if (!requestedMatches) {
       // Older sidecars ignore requestedSessionId, or the backend had to avoid a
       // collision. Discard frames captured under the speculative id and replay
@@ -4917,7 +4921,7 @@ async function attachSession(sessionId: string, retryReference: string = initial
       afterSequence: lastSequence,
     }, { timeoutMs: 15_000 });
     if (info.sessionId !== sessionId) throw new Error(t("errors.sessionChanged"));
-    session.value = info;
+    bindTerminalSession(info);
     terminalState.value = "connected";
     reconnectPending.value = false;
     if (info.replay && !info.replay.complete) {
@@ -5003,11 +5007,34 @@ async function autoStartTunnelProfiles() {
   }
 }
 
+function bindTerminalSession(info: SessionInfo) {
+  session.value = info;
+  directoryTrackingSupported.value = info.directoryTrackingSupported ?? true;
+  if (!info.bastionMode) return;
+  // A restored file panel or directory-follow preference must not cause a
+  // second login. Only an explicit file operation starts the SFTP connection.
+  followDirectory.value = false;
+  sudoMode.value = false;
+  sftpPaneOpen.value = false;
+  sftpInitialPathPending.value = true;
+  sftpListingLoaded.value = false;
+  currentPath.value = info.bastionSftpDirectory || "/";
+  entries.value = [];
+  sftpHomePath.value = "";
+  diskUsage.value = undefined;
+}
+
 async function afterSessionConnected() {
   terminalError.value = "";
   terminal?.focus();
   scheduleFit();
   await writeWorkbenchState();
+  if (bastionMode.value) {
+    reconnectWasPending.value = false;
+    void probeLocalCapabilities();
+    await restoreTransfers();
+    return;
+  }
   if (followDirectory.value) await setDirectoryTracking(true);
   void autoStartTunnelProfiles();
   if (sftpAutoConnect.value) {
@@ -6723,60 +6750,6 @@ function toggleSftpPane() {
   void nextTick(scheduleFit);
 }
 
-// 全局偏好只影响新工作台的初始面板状态；当前工作台不被连带切换。
-function toggleSftpPaneDefaultOpen() {
-  sftpPaneDefaultOpen.value = !sftpPaneDefaultOpen.value;
-  try {
-    pluginStore.setItem(SFTP_PANE_OPEN_KEY, sftpPaneDefaultOpen.value ? "true" : "false");
-  } catch {
-    // localStorage 不可用时偏好仅对当前会话生效。
-  }
-}
-
-function loadSftpPaneDefaultOpen(): boolean {
-  try {
-    return sanitizeSftpPaneDefaultOpen(pluginStore.getItem(SFTP_PANE_OPEN_KEY));
-  } catch {
-    return false;
-  }
-}
-
-// SFTP 自动连接全局偏好：关闭后连接成功不再自动加载 SFTP 目录（#179）。
-function toggleSftpAutoConnect() {
-  sftpAutoConnect.value = !sftpAutoConnect.value;
-  try {
-    pluginStore.setItem(SFTP_AUTO_CONNECT_KEY, sftpAutoConnect.value ? "true" : "false");
-  } catch {
-    // localStorage 不可用时偏好仅对当前会话生效。
-  }
-}
-
-function loadSftpAutoConnect(): boolean {
-  try {
-    return sanitizeSftpAutoConnectPref(pluginStore.getItem(SFTP_AUTO_CONNECT_KEY));
-  } catch {
-    return true;
-  }
-}
-
-// 目录跟随全局偏好：开关切换时同步写入（与 per-tab workbenchState 并行，
-// 后者为恢复的 tab 提供更精确的状态；这里是新 tab 的缺省来源）。
-function loadDirectoryFollowPref(): boolean {
-  try {
-    return sanitizeDirectoryFollowPref(pluginStore.getItem(FOLLOW_DIRECTORY_KEY));
-  } catch {
-    return false;
-  }
-}
-
-function persistDirectoryFollowPref(enabled: boolean) {
-  try {
-    pluginStore.setItem(FOLLOW_DIRECTORY_KEY, enabled ? "true" : "false");
-  } catch {
-    // pluginStore 不可用时全局偏好仅对当前会话生效，per-tab 恢复不受影响。
-  }
-}
-
 // 下载偏好（保存目录 + 每次询问 + 终端字体来源）：权威存储在 sidecar
 // preferences.json——工作台 iframe 是 sandbox="allow-scripts"（opaque
 // origin），localStorage 直接抛 SecurityError；localStorage 仅作 web
@@ -8228,7 +8201,7 @@ function pushTerminalCommandHistory(command: string) {
 const remoteHistoryLoadedSessions = new Set<string>();
 
 async function loadRemoteShellHistory(sessionId: string) {
-  if (!sessionId || remoteHistoryLoadedSessions.has(sessionId)) return;
+  if (bastionMode.value || !sessionId || remoteHistoryLoadedSessions.has(sessionId)) return;
   remoteHistoryLoadedSessions.add(sessionId);
   try {
     // 作用域在 await 前锁定：拉取期间切连接时结果仍落回发起时的桶，不会把
@@ -8458,7 +8431,7 @@ function toggleConnectionInfo() {
     void refreshConnectionAuthMethod();
     // 发行版徽标数据源是 metrics 快照：未拉过时补拉一次（一次 exec，约 0.4s），
     // 否则从未开过指标浮层的会话在连接信息里永远看不到徽标。
-    if (!metrics.value) void refreshMetrics();
+    if (!metrics.value && !bastionMode.value) void refreshMetrics();
   }
 }
 
@@ -8612,7 +8585,12 @@ const { handlePluginEvent } = usePluginEvents({
   terminalDiag, batchBarSourceId, applyRemoteBatchBarState,
   hostKeyPrompt, rdpCertPrompt, rdpCertRemember, connectLog,
   scheduleSessionReconnect, cancelSessionReconnect,
-  closeWorkbenchAfterRemoteExit: () => window.dbxPlugin.closeWorkbench?.(),
+  closeWorkbenchAfterRemoteExit: () => {
+    if (!bastionMode.value) return window.dbxPlugin.closeWorkbench?.();
+    // Keep the gateway's last message visible and offer a manual reconnect.
+    terminalState.value = "disconnected";
+    terminalError.value = t("disconnected");
+  },
   // 远端强杀：保留 tab 并把提示落到终端错误区（状态帧通常已先行置位，
   // 这里兜底幂等重写，确保即使帧重排也一定看到原因）。
   markRemoteKilled: () => {
@@ -8701,7 +8679,7 @@ async function refreshPanelMetrics() {
 let panelMetricsTimer = 0;
 watch([connected, panelSurface, localTerminalActive], ([isConnected, onPanel, isLocal]) => {
   window.clearInterval(panelMetricsTimer);
-  if (!onPanel || (!isConnected && !isLocal)) return;
+  if (!onPanel || bastionMode.value || (!isConnected && !isLocal)) return;
   void refreshPanelMetrics();
   panelMetricsTimer = window.setInterval(() => {
     if (!metricsOpen.value && !metricsLoading.value && document.visibilityState === "visible") void refreshPanelMetrics();
@@ -8743,7 +8721,7 @@ const panelNetRates = computed<{ rx: number; tx: number } | null>(() => {
 });
 
 async function refreshDiskUsage() {
-  if (!session.value) return;
+  if (!session.value || bastionMode.value) return;
   const path = currentPath.value;
   const usage = await window.dbxPlugin
     .invoke<DiskUsage>("sftp/diskUsage", { sessionId: session.value.sessionId, path }, { timeoutMs: 30_000 })
@@ -9495,6 +9473,12 @@ watch([splitRatio, paneOrder, paneDirection, sftpPaneOpen, followDirectory, sudo
 // （连接时已打开的面板不触发；已加载过或无会话也不触发，见 shouldLazyLoadSftpListing）。
 watch(sftpPaneOpen, (open) => {
   if (!shouldLazyLoadSftpListing({ paneOpen: open, sessionLive: !!session.value, listingLoaded: sftpListingLoaded.value })) return;
+  if (bastionMode.value) {
+    const directory = session.value?.bastionSftpDirectory;
+    const firstListing = directory ? loadDirectory(directory) : loadHome();
+    void firstListing.catch(cause => showError(cause, "sftp"));
+    return;
+  }
   // 首次手动打开面板同样回落到服务器主目录。
   if (sftpInitialPathPending.value) {
     sftpInitialPathPending.value = false;
@@ -9912,7 +9896,7 @@ function flagHintsSource(command: string): string {
              新开工作台 tab，并在当前已认证 transport 上另开 channel（不重复 MFA/
              不重复输密码），与「+」菜单里的同名项是同一个函数。 -->
         <button
-          v-if="!localUiMode && !isRdpConnection && toolbarButtonVisible('copySession')"
+          v-if="!bastionMode && !localUiMode && !isRdpConnection && toolbarButtonVisible('copySession')"
           class="icon-button icon-emerald"
           :disabled="!connectionId || !connected"
           :title="t('copySessionTab')"
@@ -9944,8 +9928,8 @@ function flagHintsSource(command: string): string {
               <template v-if="!sessionMenuShellOpen && !sessionMenuShellPickOpen">
                 <h3>{{ t("sessionMenu.title") }}</h3>
                 <button v-if="!localUiMode && !isRdpConnection" class="session-menu-item" :disabled="!connectionId" @click="sessionMenuOpen = false; openNewSessionTab();"><SquarePlus />{{ t("newSessionTab") }}</button>
-                <button v-if="!localUiMode && !isRdpConnection" class="session-menu-item" :disabled="!connectionId || !connected" @click="sessionMenuOpen = false; openCopiedSessionTab();"><Copy />{{ t("copySessionTab") }}</button>
-                <button v-if="!localUiMode && !isRdpConnection" class="session-menu-item" :disabled="!connectionId || !connected" @click="sessionMenuOpen = false; openCommandSessionTab();"><TerminalIcon />{{ t("spawnSessionTab") }}</button>
+                <button v-if="!bastionMode && !localUiMode && !isRdpConnection" class="session-menu-item" :disabled="!connectionId || !connected" @click="sessionMenuOpen = false; openCopiedSessionTab();"><Copy />{{ t("copySessionTab") }}</button>
+                <button v-if="!bastionMode && !localUiMode && !isRdpConnection" class="session-menu-item" :disabled="!connectionId || !connected" @click="sessionMenuOpen = false; openCommandSessionTab();"><TerminalIcon />{{ t("spawnSessionTab") }}</button>
                 <template v-if="!localUiMode"><hr class="session-menu-separator" /></template>
                 <!-- 本地终端：sidecar 所在机器的登录 shell。与 SSH 会话互斥展示，
                      已连接时经确认先关 SSH；退出态由终端覆盖层提供重开出口。
@@ -10077,18 +10061,18 @@ function flagHintsSource(command: string): string {
         <button v-if="!localUiMode" class="icon-button icon-emerald" :title="t('reconnect')" :aria-label="t('reconnect')" :disabled="terminalState === 'connecting' && !reconnectPending" @click="reconnectNow"><PlugZap /></button>
         <!-- 一键 sudo -v：向当前 PTY 写入命令刷新 sudo 凭据缓存；quick sudo 自动应答
              是否启用由连接设置决定（设置弹窗），工作台不再提供开关。 -->
-        <button v-if="!localUiMode" class="icon-button icon-emerald" :title="t('sudoRefresh.title')" :aria-label="t('sudoRefresh.title')" :disabled="!connected" @click="sendSudoRefresh"><ShieldCheck /></button>
+        <button v-if="!bastionMode && !localUiMode" class="icon-button icon-emerald" :title="t('sudoRefresh.title')" :aria-label="t('sudoRefresh.title')" :disabled="!connected" @click="sendSudoRefresh"><ShieldCheck /></button>
         <!-- quick sudo profiles 管理入口（M32-A）已归位设置·sudo：工具条不再放
              管理类按钮，sudoRefresh 保留为会话内即时动作。 -->
         <button v-if="!localUiMode && toolbarButtonVisible('alertTriage')" class="icon-button icon-cyan" :title="t('alertTriage.title')" :aria-label="t('alertTriage.title')" @click="openAlertTriage"><Siren /></button>
         <!-- main 新增的端口转发入口同属 SSH 专属：沿用 A4 惯例在本地模式整体隐藏。 -->
-        <button v-if="!localUiMode && toolbarButtonVisible('forwards')" class="icon-button icon-cyan" :title="t('forwards.title')" :aria-label="t('forwards.title')" :disabled="!connectionId" @click="forwardsOpen = true"><Network /></button>
+        <button v-if="!bastionMode && !localUiMode && toolbarButtonVisible('forwards')" class="icon-button icon-cyan" :title="t('forwards.title')" :aria-label="t('forwards.title')" :disabled="!connectionId" @click="forwardsOpen = true"><Network /></button>
         <!-- 监控面板入口（多服务器 dashboard 独立 tab，与连接右键 manage-monitor 同一落点）：SSH 专属，本地模式隐藏。 -->
-        <button v-if="!localUiMode && canOpenMonitorPanel && toolbarButtonVisible('monitor')" class="icon-button icon-cyan" :title="t('monitor.title')" :aria-label="t('monitor.title')" :disabled="!connectionId" @click="openMonitorPanel"><Activity /></button>
+        <button v-if="!bastionMode && !localUiMode && canOpenMonitorPanel && toolbarButtonVisible('monitor')" class="icon-button icon-cyan" :title="t('monitor.title')" :aria-label="t('monitor.title')" :disabled="!connectionId" @click="openMonitorPanel"><Activity /></button>
         <!-- 鲸鱼按钮独立开合 Docker 浮窗；不占用监控工作台 tab。 -->
-        <button v-if="toolbarButtonVisible('docker')" class="icon-button icon-blue" :class="{ 'is-active': dockerOpen }" :title="t('docker.toolbarTitle')" :aria-label="t('docker.toolbarTitle')" :aria-pressed="dockerOpen" @click.stop="toggleDockerPanel"><DockerWhaleLogo /></button>
+        <button v-if="!bastionMode && toolbarButtonVisible('docker')" class="icon-button icon-blue" :class="{ 'is-active': dockerOpen }" :title="t('docker.toolbarTitle')" :aria-label="t('docker.toolbarTitle')" :aria-pressed="dockerOpen" @click.stop="toggleDockerPanel"><DockerWhaleLogo /></button>
         <label v-if="!localUiMode" class="follow-directory-control" :title="t('followTerminal')">
-          <Switch size="sm" :model-value="followDirectory" :disabled="!connected || panelSurface" @update:model-value="setDirectoryTracking" />
+          <Switch size="sm" :model-value="followDirectory" :disabled="!connected || panelSurface || bastionMode" @update:model-value="setDirectoryTracking" />
           <span>{{ t("followTerminal") }}</span>
         </label>
         <span class="toolbar-separator" aria-hidden="true" />
@@ -10174,7 +10158,7 @@ function flagHintsSource(command: string): string {
         <!-- 高亮规则管理（M32-A2）已归位设置·终端（HighlightRulesSection）：
              工具条不再放配置编辑器，渲染扫描（compiledHighlightRules）仍在。 -->
         <span class="toolbar-separator" aria-hidden="true" />
-        <button v-if="toolbarButtonVisible('metrics')" class="icon-button icon-emerald" :class="{ 'is-active': metricsOpen }" :title="t('metrics')" :aria-label="t('metrics')" :aria-pressed="metricsOpen" :disabled="!connected" @click="toggleMetrics"><Gauge /></button>
+        <button v-if="!bastionMode && toolbarButtonVisible('metrics')" class="icon-button icon-emerald" :class="{ 'is-active': metricsOpen }" :title="t('metrics')" :aria-label="t('metrics')" :aria-pressed="metricsOpen" :disabled="!connected" @click="toggleMetrics"><Gauge /></button>
         <button v-if="toolbarButtonVisible('recording')" class="icon-button" :class="{ 'is-recording': recordingActive }" :title="recordingActive ? t('recordingStop') : t('recordingTitle')" :aria-label="recordingActive ? t('recordingStop') : t('recordingTitle')" :disabled="!recordingTarget" @click="toggleRecording"><Disc /></button>
         <button v-if="toolbarButtonVisible('recordings')" class="icon-button" :class="{ 'is-active': recordingsOpen }" :title="t('recordingsTitle')" :aria-label="t('recordingsTitle')" :aria-pressed="recordingsOpen" @click="toggleRecordings"><Film /></button>
         <!-- 设置弹窗承载 SSH/SFTP/终端专属分节（sudo/agent/安全/命名编码…），
@@ -10193,8 +10177,8 @@ function flagHintsSource(command: string): string {
             <label><input type="checkbox" :checked="showSftpPermissions" @change="toggleSftpPermissions" />{{ t("sftpShowPermissions") }}</label>
             <label :title="t('sftpCompactRows')"><input type="checkbox" :checked="sftpCompactRows" @change="toggleSftpCompactRows" />{{ t("sftpCompactRows") }}</label>
             <hr class="columns-popover-separator" />
-            <label :title="t('sftpPane.defaultOpenHint')"><input type="checkbox" :checked="sftpPaneDefaultOpen" @change="toggleSftpPaneDefaultOpen" />{{ t("sftpPane.defaultOpen") }}</label>
-            <label :title="t('sftpPane.autoConnectHint')"><input type="checkbox" :checked="sftpAutoConnect" @change="toggleSftpAutoConnect" />{{ t("sftpPane.autoConnect") }}</label>
+            <label v-if="!bastionMode" :title="t('sftpPane.defaultOpenHint')"><input type="checkbox" :checked="sftpPaneDefaultOpen" @change="toggleSftpPaneDefaultOpen" />{{ t("sftpPane.defaultOpen") }}</label>
+            <label v-if="!bastionMode" :title="t('sftpPane.autoConnectHint')"><input type="checkbox" :checked="sftpAutoConnect" @change="toggleSftpAutoConnect" />{{ t("sftpPane.autoConnect") }}</label>
             </PopoverContent>
           </Popover>
         </div>
@@ -11280,7 +11264,7 @@ function flagHintsSource(command: string): string {
           <button class="icon-button icon-amber" :title="t('newFolder')" :aria-label="t('newFolder')" :disabled="!connected || !canWrite" @click="operationDraft = ''; operationDialog = 'mkdir'"><FolderPlus /></button>
           <button class="icon-button icon-amber" :title="t('sftpNewFile.action')" :aria-label="t('sftpNewFile.action')" :disabled="!connected || !canWrite" @click="openNewFileDialog"><FilePlus /></button>
           <label class="follow-directory-control sudo-label" :title="!canWrite ? t('readOnly') : t('sudo.modeHint')">
-            <Switch size="sm" :model-value="sudoMode" :disabled="!connected || !canWrite" @update:model-value="toggleSudoMode" />
+            <Switch size="sm" :model-value="sudoMode" :disabled="!connected || !canWrite || bastionMode" @update:model-value="toggleSudoMode" />
             <span>{{ t("sudo.mode") }}</span>
           </label>
         </div>

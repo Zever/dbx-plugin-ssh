@@ -182,8 +182,8 @@ pub(super) async fn enrich_owner_names(
         return;
     }
     let session = match runtime.session(session_id).await {
-        Ok(session) => session,
-        Err(_) => return,
+        Ok(session) if session.bastion.is_none() => session,
+        _ => return,
     };
     // GNU renders epoch mtimes with `--time-style=+%s` (same trick sudo_fs
     // uses); BusyBox/BSD reject that option, so a plain `ls -l` retry covers
@@ -239,8 +239,8 @@ pub(crate) async fn lookup_owner_group_names(
     path: &str,
 ) -> (Option<String>, Option<String>) {
     let session = match runtime.session(session_id).await {
-        Ok(s) => s,
-        Err(_) => return (None, None),
+        Ok(s) if s.bastion.is_none() => s,
+        _ => return (None, None),
     };
     let cmd = format!("stat -c '%U %G' -- {}", exec::shell_quote(path));
     let output = match exec::exec_plain(

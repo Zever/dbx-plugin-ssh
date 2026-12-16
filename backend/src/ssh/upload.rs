@@ -275,6 +275,10 @@ impl SshRuntime {
         read_only: bool,
         latin1: bool,
     ) -> CompressionMode {
+        let session = self.session(session_id).await;
+        if session.is_ok_and(|s| s.bastion.is_some()) {
+            return CompressionMode::None;
+        }
         let policy = crate::preferences::transfer_compress_mode(&self.data_dir);
         let threshold = crate::preferences::transfer_compress_threshold_mib(&self.data_dir);
         let parallelism = transfer_compress::local_parallelism();

@@ -1,6 +1,33 @@
 use super::*;
 
+impl SessionEntry {
+    /// Gate callers which would open a second channel on the terminal transport.
+    pub(super) fn require_auxiliary_channel(&self) -> Result<(), String> {
+        if self.bastion.is_some() {
+            return Err("Bastion mode reserves this SSH connection for the terminal".to_string());
+        }
+        Ok(())
+    }
+
+    pub(super) async fn close_sftp_link(&self) {
+        let mut current = self.sftp.lock().await;
+        let link = current.take();
+        if let Ok(mut guard) = self.sftp_ledger.lock() {
+            guard.take();
+        }
+        drop(current);
+        if let Some(link) = link {
+            link.transport.release().await;
+        }
+    }
+}
+
 impl SshRuntime {
+    pub(super) async fn serial_sftp(&self, session_id: &str) -> Result<bool, String> {
+        Ok(self.session(session_id).await?.bastion.is_some()
+            || crate::preferences::sftp_compat_mode(&self.data_dir))
+    }
+
     /// Connection-level sudoers-style allowlist for privileged commands
     /// (`sudo_whitelist` in the connection's external config). Empty config
     /// = gate off; otherwise the command (minus a leading `sudo` token) must
@@ -51,11 +78,29 @@ impl SshRuntime {
         let Ok(session) = self.session(session_id).await else {
             return;
         };
-        session.sftp.lock().await.take();
-        // Dropping the guard logs CLOSE for the dead primary SFTP channel.
-        if let Ok(mut guard) = session.sftp_ledger.lock() {
-            guard.take();
+        session.close_sftp_link().await;
+    }
+
+    async fn sftp_transport(&self, session: &SessionEntry) -> Result<TaskTransport, String> {
+        let Some(bastion) = &session.bastion else {
+            return Ok(TaskTransport::Session {
+                handle: session.handle.clone(),
+            });
         };
+        let profile = self.stored_connection(&session.connection_id).await?;
+        if !profile.bastion_mode
+            || profile.host != bastion.endpoint.host
+            || profile.port != bastion.endpoint.port
+            || profile.username != bastion.endpoint.username
+            || profile.read_only != session.read_only
+        {
+            return Err("SSH profile changed. Reconnect before using SFTP.".to_string());
+        }
+        let operation = format!("sftp-{}", Uuid::new_v4());
+        let (handle, jumps) = self
+            .connect_authenticated(&profile, &operation, Some(bastion.emitter.clone()))
+            .await?;
+        Ok(TaskTransport::Dedicated { handle, jumps })
     }
 
     /// SFTP 会话建立。老旧服务器兼容模式（M14-B，偏好 `sftp_compat_mode`）
@@ -65,17 +110,53 @@ impl SshRuntime {
     async fn sftp_with_compat(&self, session_id: &str) -> Result<Arc<SharedSftp>, String> {
         let session = self.session(session_id).await?;
         let mut current = session.sftp.lock().await;
-        if let Some(sftp) = current.as_ref() {
-            return Ok(sftp.clone());
+        if let Some(link) = current.as_ref() {
+            if !link.transport.handle().is_closed() {
+                return Ok(link.client.clone());
+            }
         }
-        let (channel, ledger_guard) = channel_ledger::open_session_guarded(&session.handle, "sftp")
-            .await
-            .map_err(|error| format!("Failed to open SFTP channel: {error}"))?;
+        if let Some(stale) = current.take() {
+            if let Ok(mut guard) = session.sftp_ledger.lock() {
+                guard.take();
+            }
+            stale.transport.release().await;
+        }
+        // The ledger identifies a dedicated handle by address. Keep it stable
+        // when this transport moves into the per-session cache.
+        let transport = Box::new(self.sftp_transport(&session).await?);
+        let compat =
+            session.bastion.is_some() || crate::preferences::sftp_compat_mode(&self.data_dir);
+        let client = match Self::start_sftp(&session, &transport, compat).await {
+            Ok(client) if session.connected.load(Ordering::Acquire) => client,
+            result => {
+                transport.release().await;
+                return Err(result
+                    .err()
+                    .unwrap_or_else(|| "SSH session closed".to_string()));
+            }
+        };
+        *current = Some(SftpLink {
+            client: client.clone(),
+            transport,
+        });
+        Ok(client)
+    }
+
+    async fn start_sftp(
+        session: &SessionEntry,
+        transport: &TaskTransport,
+        compat: bool,
+    ) -> Result<Arc<SharedSftp>, String> {
+        let (channel, ledger_guard) = if session.bastion.is_some() {
+            channel_ledger::open_session_guarded(transport.handle(), "sftp/bastion").await
+        } else {
+            channel_ledger::open_session_guarded(&session.handle, "sftp").await
+        }
+        .map_err(|error| format!("Failed to open SFTP channel: {error}"))?;
         channel
             .request_subsystem(true, "sftp")
             .await
             .map_err(|error| format!("Failed to start SFTP: {error}"))?;
-        let compat = crate::preferences::sftp_compat_mode(&self.data_dir);
         // Compat mode keeps the legacy one-request-at-a-time discipline.
         let sftp = Arc::new(SharedSftp::new(
             SftpSession::new_with_config(channel.into_stream(), sftp_client_config(compat))
@@ -83,11 +164,10 @@ impl SshRuntime {
                 .map_err(sftp_error)?,
             compat,
         ));
-        *current = Some(sftp.clone());
         if let Ok(mut slot) = session.sftp_ledger.lock() {
             *slot = Some(ledger_guard);
         }
-        Ok(sftp.clone())
+        Ok(sftp)
     }
 
     /// 探测/建立失败的一次性兼容建议（M14-B）：每个会话只提示一次，避免
@@ -222,9 +302,11 @@ impl SshRuntime {
     ) -> Result<TaskTransport, String> {
         if let Ok(session_id) = self.session_id_for_connection(connection_id).await {
             if let Ok(session) = self.session(&session_id).await {
-                return Ok(TaskTransport::Session {
-                    handle: session.handle.clone(),
-                });
+                if session.bastion.is_none() {
+                    return Ok(TaskTransport::Session {
+                        handle: session.handle.clone(),
+                    });
+                }
             }
         }
         let connection = self.stored_connection(connection_id).await?;

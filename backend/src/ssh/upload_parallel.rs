@@ -71,7 +71,7 @@ impl SshRuntime {
             )
             .await?;
         }
-        let compat = crate::preferences::sftp_compat_mode(&self.data_dir);
+        let compat = self.serial_sftp(session_id).await?;
         // Never in compat mode, which exists to keep requests from overlapping.
         // Otherwise: the commit needs the target's attributes anyway, and that
         // STAT does not depend on the create, so it rides the same round trip
