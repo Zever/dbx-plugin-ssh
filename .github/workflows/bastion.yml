@@ -212,3 +212,61 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/bastion/publish.py "$RUNNER_TEMP/signed" "$TESTED_TREE" "$UPSTREAM"
+
+  mirror:
+    needs: [prepare, publish]
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' &&
+      (needs.publish.result == 'success' || needs.prepare.outputs.needed == 'false')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      deploy: ${{ steps.check.outputs.deploy }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: bastion
+      - name: Check whether the live mirrors need refreshing
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          deploy=true
+          if [ "$GITHUB_EVENT_NAME" = schedule ] && [ "${{ needs.prepare.outputs.needed }}" = false ]; then
+            current=$(jq -r '.plugins[0].versions[0].artifacts[0].sha256' catalog/bastion.json)
+            pages=$(curl -fsS --max-time 20 https://zever.github.io/dbx-plugin-ssh/bastion.json | jq -r '.plugins[0].versions[0].artifacts[0].sha256' || true)
+            branch=$(gh api -H 'Accept: application/vnd.github.raw+json' 'repos/Zever/dbx-plugin-ssh/contents/bastion.json?ref=bastion-dist' | jq -r '.plugins[0].versions[0].artifacts[0].sha256' || true)
+            if [ "$current" = "$pages" ] && [ "$current" = "$branch" ]; then deploy=false; fi
+          fi
+          echo "deploy=$deploy" >> "$GITHUB_OUTPUT"
+      - name: Verify the signed release and refresh the jsDelivr branch
+        if: steps.check.outputs.deploy == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/bastion/mirror.py "$RUNNER_TEMP/website"
+      - name: Test the mirrored catalog and package
+        if: steps.check.outputs.deploy == 'true'
+        timeout-minutes: 5
+        run: python3 app/test/bastion_mirror.py "$RUNNER_TEMP"/website/packages/"$(jq -r '.plugins[0].latestVersion' catalog/bastion.json)"/*.dbxp
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        if: steps.check.outputs.deploy == 'true'
+        with:
+          path: ${{ runner.temp }}/website
+
+  pages:
+    needs: mirror
+    if: "!cancelled() && needs.mirror.result == 'success' && needs.mirror.outputs.deploy == 'true'"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - name: Publish signed DBX downloads
+        id: publish
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
