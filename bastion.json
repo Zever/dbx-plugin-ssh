@@ -1,0 +1,58 @@
+{
+  "catalogVersion": 1,
+  "repository": {
+    "id": "zever-bastion",
+    "name": "Zever · SSH 堡垒机",
+    "homepage": "https://github.com/Zever/dbx-plugin-ssh"
+  },
+  "compatibility": [
+    {
+      "pluginId": "io.dbx.ssh",
+      "version": "0.7.24-bastion.1",
+      "dbx": ">=0.6.59",
+      "hostApi": ">=1.5.0"
+    }
+  ],
+  "plugins": [
+    {
+      "id": "io.dbx.ssh",
+      "publisher": "Zever",
+      "verified": false,
+      "source": "https://github.com/Zever/dbx-plugin-ssh/tree/bastion",
+      "homepage": "https://github.com/Zever/dbx-plugin-ssh",
+      "name": "SSH 堡垒机增强版",
+      "description": "终端与 SFTP 独立连接，保留普通 SSH 登录。",
+      "tags": [
+        "ssh",
+        "sftp",
+        "bastion"
+      ],
+      "permissions": [
+        "host.events",
+        "host.binary",
+        "host.filesystem",
+        "host.workbench",
+        "host.storage",
+        "host.clipboard:read",
+        "host.ai"
+      ],
+      "mcpTools": true,
+      "latestVersion": "0.7.24-bastion.1",
+      "versions": [
+        {
+          "version": "0.7.24-bastion.1",
+          "releaseNotes": "基于官方 ssh-v0.7.23，仅适用于 Windows x64。",
+          "artifacts": [
+            {
+              "target": "windows-x64",
+              "signingKeyId": "zever.ssh.bastion.2026",
+              "size": 19467958,
+              "url": "./packages/0.7.24-bastion.1/io.dbx.ssh-0.7.24-bastion.1-windows-x64.dbxp",
+              "sha256": "9abf2ededc92b4d927f69eeb210c7de900ba9891d6a3348be5383523d064d563"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
