@@ -9,7 +9,6 @@
     {
       "pluginId": "io.dbx.ssh",
       "version": "0.7.25-bastion.1",
-      "dbx": ">=0.6.59",
       "hostApi": ">=1.5.0"
     }
   ],

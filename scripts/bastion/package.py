@@ -67,11 +67,20 @@ def prepare(incoming, output, stable):
         "target": "windows-x64", "signingKeyId": KEY["keyId"], "size": target.stat().st_size,
         "url": f"{REPO}/releases/download/bastion-v{version}/{filename}", "sha256": sha,
     }
-    catalog = {
+    catalog = build_catalog(manifest, stable, record)
+    (output/"bastion.json").write_text(json.dumps(catalog,ensure_ascii=False,indent=2)+"\n", encoding="utf8")
+    (output/"SHA256SUMS").write_text(f"{sha}  {filename}\n", encoding="ascii")
+    print("Signed Windows x64 package:", filename, sha)
+
+
+def build_catalog(manifest, stable, record):
+    version = manifest["version"]
+    # DBX's catalog matcher rejects beta builds against stable lower bounds.
+    # Keep engines.dbx in the signed package for the beta-aware installer.
+    return {
         "catalogVersion": 1,
         "repository": {"id":STORE,"name":"Zever · SSH 堡垒机","homepage":REPO},
-        "compatibility": [{"pluginId":ID,"version":version,"dbx":manifest["engines"]["dbx"],
-                           "hostApi":manifest["engines"]["host_api"]}],
+        "compatibility": [{"pluginId":ID,"version":version,"hostApi":manifest["engines"]["host_api"]}],
         "plugins": [{
             "id":ID, "publisher":"Zever","verified":False,"source":REPO+"/tree/bastion",
             "homepage":REPO,"name":"SSH 堡垒机增强版","description":"终端与 SFTP 独立连接，保留普通 SSH 登录。",
@@ -80,9 +89,6 @@ def prepare(incoming, output, stable):
             "versions":[{"version":version,"releaseNotes":f"基于官方 {stable}，仅适用于 Windows x64。","artifacts":[record]}],
         }],
     }
-    (output/"bastion.json").write_text(json.dumps(catalog,ensure_ascii=False,indent=2)+"\n", encoding="utf8")
-    (output/"SHA256SUMS").write_text(f"{sha}  {filename}\n", encoding="ascii")
-    print("Signed Windows x64 package:", filename, sha)
 
 
 if __name__=="__main__":

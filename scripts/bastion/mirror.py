@@ -114,7 +114,16 @@ def publish(output):
         render(source,asset.read_bytes(),output)
 
     # Keep the previous package accessible while cached clients still use its catalog.
-    if parents and old_version != version and re.fullmatch(r"\d+\.\d+\.\d+-bastion\.[1-9]\d*", old_version):
+    if parents and old_version == version:
+        # A metadata-only refresh must not evict the previous signed package.
+        for entry in git("ls-tree", "-r", "--name-only", previous, "--", "packages").decode().splitlines():
+            match = re.fullmatch(r"packages/(\d+\.\d+\.\d+-bastion\.[1-9]\d*)/io\.dbx\.ssh-\1-windows-x64\.dbxp", entry)
+            if match and match[1] != version:
+                prior = git("show", previous+":"+entry)
+                validate_signature(prior, match[1])
+                (output/entry).parent.mkdir(exist_ok=True, parents=True)
+                (output/entry).write_bytes(prior)
+    elif parents and re.fullmatch(r"\d+\.\d+\.\d+-bastion\.[1-9]\d*", old_version):
         oldpath = f"packages/{old_version}/{ID}-{old_version}-windows-x64.dbxp"
         if old_asset["size"] <= CDN_LIMIT and old_asset["url"] == "./"+oldpath:
             old_bytes = git("show",previous+":"+oldpath)
@@ -142,7 +151,7 @@ def publish(output):
             blob=git("hash-object","-w","--stdin",data=data).decode().strip()
             git("update-index","--add","--cacheinfo","100644",blob,path.relative_to(output).as_posix(),env=env)
         tree = git("write-tree",env=env).decode().strip()
-        if not parents or old_version != version:
+        if not parents or tree != git("rev-parse", previous+"^{tree}").decode().strip():
             commit=git("commit-tree",tree,*parents,"-m","同步堡垒机签名包和加速目录 "+version,env=env).decode().strip()
             git("push","origin",commit+":"+DIST)
 

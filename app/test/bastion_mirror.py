@@ -4,6 +4,7 @@ import json
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from urllib.parse import urljoin
 
@@ -17,6 +18,19 @@ class Publish(unittest.TestCase):
         self.catalog = json.loads((ROOT / "catalog/bastion.json").read_bytes())
         self.plugin = self.catalog["plugins"][0]
         self.version = self.plugin["latestVersion"]
+
+    def test_catalog_checks_host_api_but_package_checks_dbx(self):
+        import package
+        with zipfile.ZipFile(pkg) as archive:
+            manifest = json.loads(archive.read("manifest.json"))
+        self.assertTrue(manifest["engines"]["dbx"])
+        self.assertEqual(self.catalog["compatibility"], [{
+            "pluginId": manifest["id"], "version": manifest["version"],
+            "hostApi": manifest["engines"]["host_api"],
+        }])
+        stable = json.loads((ROOT / "scripts/bastion/upstream.json").read_bytes())["tag"]
+        artifact = self.plugin["versions"][0]["artifacts"][0]
+        self.assertEqual(package.build_catalog(manifest, stable, artifact), self.catalog)
 
     def test_supports_two_distinct_urls(self):
         self.assertTrue((ROOT / "scripts/bastion/mirror.py").exists(), "missing mirror builder")
