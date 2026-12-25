@@ -56,6 +56,14 @@ try {
     const calls = () => page.evaluate(() => window.calls.filter(([m]) => /^(sftp\/(home|list|stat|read|diskUsage)|ssh\/(exec$|metrics$|terminal\/directoryTracking|session\/(open|attach)))/.test(m)));
     const startup = await calls();
     console.log(scenario, JSON.stringify(startup).slice(0, 360));
+    // The upstream split picker must survive the adjacent monitor visibility guard.
+    const monitor = page.locator('button[title="Server monitor"]');
+    assert.equal(await monitor.count(), scenario === "normal" ? 1 : 0);
+    const split = page.locator('button[title="Split panes"]:visible').first();
+    await split.click();
+    await page.locator(".split-menu-popover:visible").waitFor();
+    await page.keyboard.press("Escape");
+    await page.locator(".split-menu-popover:visible").waitFor({ state: "hidden" });
     if (scenario === "normal") {
       assert(startup.some(([method]) => method === "sftp/list"));
       assert(startup.some(([method]) => method === "ssh/exec"));

@@ -21,14 +21,19 @@ class StableUpdates(unittest.TestCase):
         rows += [{"tag_name": "ssh-v0.8.0", "prerelease": True},
                  {"tag_name": "ssh-v1.0.0", "draft": True}, {"tag_name": "other-v3.0.0"}]
         self.assertEqual(sync.latest(rows), "ssh-v0.7.10")
-        self.assertEqual(sync.variant("ssh-v0.7.22"), "0.7.23-bastion.1")
+        self.assertEqual(sync.variant("ssh-v0.7.25"), "0.7.25-bastion.1")
+        self.assertEqual(sync.variant("ssh-v1.0.0"), "1.0.0-bastion.1")
         for tag in ("ssh-v1.2.3-beta.1", "v1.2.3", "../main", "ssh-v1.2.3\n", "ssh-v01.2.3"):
             with self.assertRaises(ValueError): sync.variant(tag)
 
     def test_merge_keeps_local_behavior_and_stops_on_conflict(self):
         import stable_sync as sync
-        for conflict in (False, True):
-            with tempfile.TemporaryDirectory(dir=HERE) as tmp:
+        monitor = """<button v-if="!localUiMode && canOpenMonitorPanel && toolbarButtonVisible('monitor')" @click="openMonitorPanel">Monitor</button>"""
+        guarded = monitor.replace('v-if="', 'v-if="!bastionMode && ')
+        split = '<button id="split">Split</button>'
+        gap = "unchanged\n" * 8
+        for conflict in ("none", "adjacent", "monitor", "elsewhere", "other-file"):
+            with self.subTest(conflict=conflict), tempfile.TemporaryDirectory(dir=HERE) as tmp:
                 repo = Path(tmp)
                 def git(*args):
                     return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
@@ -48,33 +53,44 @@ class StableUpdates(unittest.TestCase):
                 (repo/"backend").mkdir()
                 (repo/".github/workflows").mkdir(parents=True)
                 (repo/".github/workflows/ci.yml").write_text("ci\n")
-                version("0.7.22")
+                vue = repo/"frontend/src/App.vue"
+                vue.parent.mkdir(parents=True)
+                vue.write_text(monitor+"\n"+gap+"original\n", newline="\n")
+                version("0.7.23")
                 (repo/"shell").write_text("original\n")
                 base = commit("base")
                 git("switch","-qc","bastion")
                 (repo/"shell").write_text("private variant\n")
-                version("0.7.23-bastion.1")
+                vue.write_text(guarded+"\n"+gap+"bastion\n", newline="\n")
+                version("0.7.24-bastion.1")
                 (repo/".github/workflows/bastion.yml").write_text("trusted\n")
                 branch = commit("variant")
                 git("switch","-q","main")
-                version("0.7.23")
-                (repo/"other").write_text("upstream fixes\n")
+                version("0.7.25")
+                button = monitor.replace("openMonitorPanel", "openOther") if conflict=="monitor" else monitor
+                tail = "upstream" if conflict=="elsewhere" else "original"
+                addition = "" if conflict=="none" else split+"\n"
+                vue.write_text(button+"\n"+addition+gap+tail+"\n", newline="\n")
+                # The upstream 0.7.25 progress document itself adds a blank line at EOF.
+                (repo/"other").write_bytes(b"upstream fixes\n\n")
                 (repo/".github/workflows/bastion.yml").write_text("untrusted\n")
-                if conflict: (repo/"shell").write_text("changed upstream\n")
+                if conflict=="other-file": (repo/"shell").write_text("changed upstream\n")
                 new = commit("upstream")
                 git("switch","-q","bastion")
-                if conflict:
+                target = "0.7.25-bastion.1"
+                if conflict not in ("none", "adjacent"):
                     with self.assertRaises(RuntimeError):
-                        sync.merge(repo,base,new,"0.7.24-bastion.1")
+                        sync.merge(repo,base,new,target)
                     self.assertEqual(git("rev-parse", "HEAD"),branch)
                     self.assertFalse(git("status","--porcelain"))
                     continue
-                sync.merge(repo,base,new,"0.7.24-bastion.1")
+                sync.merge(repo,base,new,target)
+                self.assertEqual(vue.read_text(), guarded+"\n"+addition+gap+"bastion\n")
                 self.assertEqual((repo/"shell").read_text(),"private variant\n")
-                self.assertEqual((repo/"other").read_text(),"upstream fixes\n")
+                self.assertEqual((repo/"other").read_bytes(),b"upstream fixes\n\n")
                 self.assertEqual((repo/".github/workflows/bastion.yml").read_text(),"trusted\n")
-                self.assertEqual(json.loads((repo/"manifest.json").read_bytes())["version"],"0.7.24-bastion.1")
-                self.assertIn('version = "0.7.24-bastion.1"',(repo/"backend/Cargo.lock").read_text())
+                self.assertEqual(json.loads((repo/"manifest.json").read_bytes())["version"],target)
+                self.assertIn(f'version = "{target}"',(repo/"backend/Cargo.lock").read_text())
 
 
 if __name__=="__main__":

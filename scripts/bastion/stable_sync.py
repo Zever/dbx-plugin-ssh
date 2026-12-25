@@ -12,6 +12,7 @@ TRACK = Path("scripts/bastion/upstream.json")
 SOURCE = "jinpy666/dbx-plugin-ssh"
 FORK = "Zever/dbx-plugin-ssh"
 VERSION_FILES = ("manifest.json", "backend/Cargo.toml", "backend/Cargo.lock")
+WORKBENCH = "frontend/src/App.vue"
 STABLE = re.compile(r"ssh-v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)")
 
 
@@ -29,7 +30,7 @@ def latest(rows):
 
 def variant(tag):
     major, minor, patch = number(tag)
-    return f"{major}.{minor}.{patch+1}-bastion.1"
+    return f"{major}.{minor}.{patch}-bastion.1"
 
 
 def git(repo, *args):
@@ -45,9 +46,25 @@ def set_version(path, data, version):
     return result
 
 
+def align_monitor_guard(ours, base, theirs):
+    # Upstream may insert a toolbar item immediately after the monitor button.
+    # Carry our v-if guard into both other inputs only for an unchanged button.
+    marker = '''<button v-if="!localUiMode && canOpenMonitorPanel && toolbarButtonVisible('monitor')"'''
+    lines = [line for line in base.splitlines(keepends=True) if line.lstrip().startswith(marker)]
+    if len(lines) != 1 or '@click="openMonitorPanel"' not in lines[0]:
+        raise RuntimeError("Cannot identify the original monitor button")
+    original = lines[0]
+    guarded = original.replace('v-if="', 'v-if="!bastionMode && ', 1)
+    if (ours.splitlines(keepends=True).count(guarded) != 1
+            or theirs.splitlines(keepends=True).count(original) != 1
+            or marker in ours or theirs.count(marker) != 1):
+        raise RuntimeError("Manual merge needed: monitor button changed")
+    return ours, base.replace(original, guarded, 1), theirs.replace(original, guarded, 1)
+
+
 def merge(repo, base, new, version):
-    # Resolve only package version fields automatically. A conflicting source
-    # edit, removed file, or change to the release machinery stops publication.
+    # Only normalize version fields and the exact monitor visibility guard.
+    # Git must still merge every other edit cleanly.
     if git(repo, "status", "--porcelain"):
         raise RuntimeError("Use a clean checkout")
     for tip in ("HEAD", new):
@@ -64,28 +81,36 @@ def merge(repo, base, new, version):
         # The fork owns its workflows. Never import upstream changes to them.
         git(repo, "restore", "--source=HEAD", "--staged", "--worktree", "--", ".github")
         conflicts = set(git(repo, "diff", "--name-only", "--diff-filter=U").splitlines())
-        if conflicts.difference(VERSION_FILES):
-            raise RuntimeError("Manual merge needed: "+", ".join(sorted(conflicts)))
-        for filename in VERSION_FILES:
+        unknown = conflicts.difference(VERSION_FILES, {WORKBENCH})
+        if unknown:
+            raise RuntimeError("Manual merge needed: "+", ".join(sorted(unknown)))
+        for filename in sorted(set(VERSION_FILES) | conflicts):
             path = repo / filename
             if path.is_symlink() or not path.is_file():
-                raise RuntimeError("Invalid version file")
+                raise RuntimeError("Invalid merge input: "+filename)
             if filename in conflicts:
+                inputs = [subprocess.check_output(["git","show",f"{ref}:{filename}"],cwd=repo).decode()
+                          for ref in ("HEAD", base, new)]
+                if filename == WORKBENCH:
+                    inputs = align_monitor_guard(*inputs)
+                else:
+                    inputs = [set_version(filename, source, version) for source in inputs]
                 with tempfile.TemporaryDirectory() as d:
                     sides = []
-                    for ref in ["HEAD", base, new]:
-                        source = subprocess.check_output(["git","show",f"{ref}:{filename}"],cwd=repo).decode()
+                    for source in inputs:
                         side = Path(d) / str(len(sides))
-                        side.write_bytes(set_version(filename, source, version).encode())
+                        side.write_bytes(source.encode())
                         sides.append(side)
                     out = subprocess.run(["git","merge-file","-p",*sides],cwd=repo,stdout=subprocess.PIPE)
                     if out.returncode:
-                        raise RuntimeError("Non-version conflict in "+filename)
+                        raise RuntimeError("Manual merge needed: "+filename)
                     path.write_bytes(out.stdout)
             else:
                 path.write_bytes(set_version(filename,path.read_text(encoding="utf8"),version).encode())
             git(repo,"add","--",filename)
-        git(repo,"diff","--cached","--check")
+        # Check the fork's delta against the selected release. Unmodified
+        # upstream whitespace (e.g. progress notes) is not a merge defect.
+        subprocess.run(["git", "diff", "--cached", "--check", new], cwd=repo, check=True)
     except Exception:
         subprocess.run(["git", "merge", "--abort"], cwd=repo)
         raise
