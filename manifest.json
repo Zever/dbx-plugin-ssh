@@ -3,7 +3,7 @@
   "manifest_version": 1,
   "id": "io.dbx.ssh",
   "name": "SSH",
-  "version": "0.7.24-bastion.1",
+  "version": "0.7.25-bastion.1",
   "publisher": "Zever",
   "description": "A secure terminal for interactive sessions, SFTP file transfer, remote commands, and guarded server operations.",
   "source": "https://github.com/Zever/dbx-plugin-ssh/tree/bastion",
