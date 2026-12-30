@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -21,10 +22,39 @@ class StableUpdates(unittest.TestCase):
         rows += [{"tag_name": "ssh-v0.8.0", "prerelease": True},
                  {"tag_name": "ssh-v1.0.0", "draft": True}, {"tag_name": "other-v3.0.0"}]
         self.assertEqual(sync.latest(rows), "ssh-v0.7.10")
-        self.assertEqual(sync.variant("ssh-v0.7.25"), "0.7.25-bastion.1")
-        self.assertEqual(sync.variant("ssh-v1.0.0"), "1.0.0-bastion.1")
+        self.assertEqual(sync.variant("ssh-v0.7.25"), "0.7.26-bastion.1")
+        self.assertEqual(sync.variant("ssh-v0.7.26"), "0.7.27-bastion.1")
+        self.assertEqual(sync.variant("ssh-v1.0.0"), "1.0.1-bastion.1")
         for tag in ("ssh-v1.2.3-beta.1", "v1.2.3", "../main", "ssh-v1.2.3\n", "ssh-v01.2.3"):
             with self.assertRaises(ValueError): sync.variant(tag)
+
+    def test_republish_same_stable_once_and_ignore_beta(self):
+        import stable_sync as sync
+        stable = {"tag": "ssh-v0.7.25", "sha": "upstream"}
+        rows = [{"tag_name": stable["tag"]}, {"tag_name": "ssh-v0.7.26-beta.4", "prerelease": True}]
+        env = {"GITHUB_REPOSITORY": sync.FORK, "GITHUB_REF": "refs/heads/bastion", "GITHUB_SHA": "head"}
+
+        def fake_git(repo, *args):
+            if args[0] == "fetch":
+                self.assertEqual(args[-1], "refs/tags/ssh-v0.7.25")
+            if args[0] == "rev-parse":
+                return "head" if args[1] == "HEAD" else stable["sha"]
+            return "tree"
+
+        with tempfile.TemporaryDirectory(dir=HERE) as tmp, patch.dict(sync.os.environ, env):
+            root = Path(tmp)
+            (root / sync.TRACK).parent.mkdir(parents=True)
+            (root / sync.TRACK).write_text(json.dumps(stable))
+            (root / "manifest.json").write_text(json.dumps({"version": "0.7.26-bastion.1"}))
+            catalog = root / "catalog/bastion.json"
+            catalog.parent.mkdir()
+            with patch.object(sync, "ROOT", root), patch.object(sync, "git", fake_git), \
+                    patch.object(sync, "gh", side_effect=lambda p: rows if "/releases?" in p else {"commit": {"sha": "head"}}):
+                for current, needed in [("0.7.25-bastion.1", "true"), ("0.7.26-bastion.1", "false")]:
+                    catalog.write_text(json.dumps({"plugins": [{"latestVersion": current}]}))
+                    result = sync.plan()
+                    self.assertEqual((result["tag"], result["version"], result["needed"]),
+                                     (stable["tag"], "0.7.26-bastion.1", needed))
 
     def test_merge_keeps_local_behavior_and_stops_on_conflict(self):
         import stable_sync as sync
@@ -77,7 +107,7 @@ class StableUpdates(unittest.TestCase):
                 if conflict=="other-file": (repo/"shell").write_text("changed upstream\n")
                 new = commit("upstream")
                 git("switch","-q","bastion")
-                target = "0.7.25-bastion.1"
+                target = sync.variant("ssh-v0.7.25")
                 if conflict not in ("none", "adjacent"):
                     with self.assertRaises(RuntimeError):
                         sync.merge(repo,base,new,target)

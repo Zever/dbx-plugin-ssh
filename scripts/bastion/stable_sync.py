@@ -30,7 +30,9 @@ def latest(rows):
 
 def variant(tag):
     major, minor, patch = number(tag)
-    return f"{major}.{minor}.{patch}-bastion.1"
+    # DBX ranks a prerelease below the stable build with the same core version.
+    # Advance only our package number. The source stays on the selected stable tag.
+    return f"{major}.{minor}.{patch + 1}-bastion.1"
 
 
 def git(repo, *args):
