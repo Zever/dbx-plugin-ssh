@@ -1,18 +1,5 @@
 use super::*;
 
-/// Do not hold an extra copy of the password. Before opening the file
-/// connection, compare the active profile with this terminal's identity.
-pub(super) struct BastionContext {
-    pub(super) endpoint: ConnectionEndpoint,
-    pub(super) directory: String,
-    pub(super) emitter: PluginEmitter,
-}
-
-pub(super) struct SftpLink {
-    pub(super) client: Arc<SharedSftp>,
-    pub(super) transport: Box<TaskTransport>,
-}
-
 /// `workbench_id` is kept with the session so attach can only restore the
 /// session that belongs to the same workbench. A different workbench must open
 /// its own SSH session instead of stealing another tab's PTY.

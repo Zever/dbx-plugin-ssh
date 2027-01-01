@@ -1,5 +1,18 @@
 use super::*;
 
+/// Do not hold an extra copy of the password. Before opening the file
+/// connection, compare the active profile with this terminal's identity.
+pub(super) struct BastionContext {
+    pub(super) endpoint: ConnectionEndpoint,
+    pub(super) directory: String,
+    pub(super) emitter: PluginEmitter,
+}
+
+pub(super) struct SftpLink {
+    pub(super) client: Arc<SharedSftp>,
+    pub(super) transport: Box<TaskTransport>,
+}
+
 impl SessionEntry {
     /// Gate callers which would open a second channel on the terminal transport.
     pub(super) fn require_auxiliary_channel(&self) -> Result<(), String> {

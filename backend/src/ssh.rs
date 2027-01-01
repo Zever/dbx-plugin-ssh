@@ -161,6 +161,7 @@ pub(crate) use sftp_helpers::{
     RawSftpClient,
 };
 pub use sftp_helpers::{connection_id_param, filesystem_path};
+use sftp_session::{BastionContext, SftpLink};
 pub(crate) use state::upload_cancel_error;
 use state::*;
 use sudo_support::{

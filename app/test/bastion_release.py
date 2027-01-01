@@ -13,6 +13,43 @@ sys.path.insert(0, str(ROOT / "scripts" / "bastion"))
 
 
 class StableUpdates(unittest.TestCase):
+    def test_session_menu_keeps_rename_but_not_extra_bastion_channels(self):
+        import stable_sync as sync
+        menu = ''.join(
+            f'<button v-if="!localUiMode && !isRdpConnection" class="session-menu-item" '
+            f'@click="sessionMenuOpen = false; {action}();">Open</button>\n'
+            for action in ("openCopiedSessionTab", "openCommandSessionTab")
+        )
+        rename = '<button @click="openSessionTitleDialog">Rename</button>\n'
+        guarded = menu.replace('v-if="', 'v-if="!bastionMode && ')
+        self.assertEqual(sync.align_workbench_guards(guarded, menu, menu + rename),
+                         (guarded, guarded, guarded + rename))
+        for changed in (menu.replace("openCommandSessionTab", "other"), menu + menu,
+                        menu.replace('">Open', '">Changed'), ""):
+            with self.subTest(changed=changed), self.assertRaises(RuntimeError):
+                sync.align_workbench_guards(guarded, menu, changed)
+
+    def test_download_keeps_serial_guard_and_new_wire_encoding(self):
+        import stable_sync as sync
+        call = """let lanes = download_lanes_eligible(
+            size,
+            compression,
+            throttle.enabled(),
+            crate::preferences::sftp_compat_mode(&self.data_dir),
+            latin1 && sftp_name::has_wire_escapes(&remote_path),
+        )"""
+        local = call.replace("crate::preferences::sftp_compat_mode(&self.data_dir)", "compat")
+        guard = "let compat = self.serial_sftp(session_id).await?;\n"
+        official = call.replace("latin1", "wire_lane")
+        expected = local.replace("latin1", "wire_lane")
+        self.assertEqual(sync.align_download_guard(guard + local, call, official),
+                         (guard + local, local, expected))
+        for ours, theirs in ((local, official), (guard + local, official + official),
+                             (guard + local, official.replace("wire_lane", "other")),
+                             (guard + local, official.replace("throttle.enabled()", "false"))):
+            with self.subTest(theirs=theirs), self.assertRaises(RuntimeError):
+                sync.align_download_guard(ours, call, theirs)
+
     def test_release_workflow_exists(self):
         self.assertTrue((ROOT / ".github/workflows/bastion.yml").is_file())
 

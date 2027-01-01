@@ -64,6 +64,15 @@ try {
     await page.locator(".split-menu-popover:visible").waitFor();
     await page.keyboard.press("Escape");
     await page.locator(".split-menu-popover:visible").waitFor({ state: "hidden" });
+    // Renaming is local to the tab. Only ordinary sessions may reuse a login.
+    await page.locator('button[title="Sessions"]:visible').first().click();
+    const menu = page.locator(".session-menu-popover:visible");
+    await menu.getByRole("button", { name: "Rename session", exact: true }).waitFor();
+    for (const name of ["Duplicate session (reuse login)", "Command session (reuse login)"]) {
+      assert.equal(await menu.getByRole("button", { name, exact: true }).count(), scenario === "normal" ? 1 : 0);
+    }
+    await page.keyboard.press("Escape");
+    await menu.waitFor({ state: "hidden" });
     if (scenario === "normal") {
       assert(startup.some(([method]) => method === "sftp/list"));
       assert(startup.some(([method]) => method === "ssh/exec"));

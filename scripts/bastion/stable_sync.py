@@ -13,6 +13,7 @@ SOURCE = "jinpy666/dbx-plugin-ssh"
 FORK = "Zever/dbx-plugin-ssh"
 VERSION_FILES = ("manifest.json", "backend/Cargo.toml", "backend/Cargo.lock")
 WORKBENCH = "frontend/src/App.vue"
+DOWNLOAD = "backend/src/ssh/download_start.rs"
 STABLE = re.compile(r"ssh-v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)")
 
 
@@ -48,24 +49,54 @@ def set_version(path, data, version):
     return result
 
 
-def align_monitor_guard(ours, base, theirs):
-    # Upstream may insert a toolbar item immediately after the monitor button.
-    # Carry our v-if guard into both other inputs only for an unchanged button.
-    marker = '''<button v-if="!localUiMode && canOpenMonitorPanel && toolbarButtonVisible('monitor')"'''
-    lines = [line for line in base.splitlines(keepends=True) if line.lstrip().startswith(marker)]
-    if len(lines) != 1 or '@click="openMonitorPanel"' not in lines[0]:
-        raise RuntimeError("Cannot identify the original monitor button")
-    original = lines[0]
-    guarded = original.replace('v-if="', 'v-if="!bastionMode && ', 1)
-    if (ours.splitlines(keepends=True).count(guarded) != 1
-            or theirs.splitlines(keepends=True).count(original) != 1
-            or marker in ours or theirs.count(marker) != 1):
-        raise RuntimeError("Manual merge needed: monitor button changed")
-    return ours, base.replace(original, guarded, 1), theirs.replace(original, guarded, 1)
+def align_workbench_guards(ours, base, theirs):
+    # An insertion next to a guarded button is safe only if the upstream
+    # button is unchanged and our sole edit on that line is the v-if guard.
+    monitor = '''<button v-if="!localUiMode && canOpenMonitorPanel && toolbarButtonVisible('monitor')"'''
+    menu = '<button v-if="!localUiMode && !isRdpConnection" class="session-menu-item"'
+    buttons = (
+        (monitor, '@click="openMonitorPanel"'),
+        (menu, '@click="sessionMenuOpen = false; openCopiedSessionTab();"'),
+        (menu, '@click="sessionMenuOpen = false; openCommandSessionTab();"'),
+    )
+    for marker, action in buttons:
+        if action not in base:
+            continue
+        matches = [line for line in base.splitlines(keepends=True) if action in line]
+        if len(matches) != 1 or not matches[0].lstrip().startswith(marker):
+            raise RuntimeError("Cannot identify original button: " + action)
+        original = matches[0]
+        guarded = original.replace('v-if="', 'v-if="!bastionMode && ', 1)
+        if (ours.count(action) != 1 or theirs.count(action) != 1
+                or guarded not in ours.splitlines(keepends=True)
+                or original not in theirs.splitlines(keepends=True)):
+            raise RuntimeError("Manual merge needed: button changed: " + action)
+        base = base.replace(original, guarded, 1)
+        theirs = theirs.replace(original, guarded, 1)
+    return ours, base, theirs
+
+
+def align_download_guard(ours, base, theirs):
+    # 0.7.26 broadened the filename check from latin1 to all wire encodings.
+    # Keep the per-session SFTP guard in the adjacent argument; never select
+    # a whole side of the file or substitute other download conditions.
+    call = """let lanes = download_lanes_eligible(
+            size,
+            compression,
+            throttle.enabled(),
+            crate::preferences::sftp_compat_mode(&self.data_dir),
+            latin1 && sftp_name::has_wire_escapes(&remote_path),
+        )"""
+    serial = call.replace("crate::preferences::sftp_compat_mode(&self.data_dir)", "compat")
+    wire = call.replace("latin1", "wire_lane")
+    if (base.count(call) != 1 or ours.count(serial) != 1 or theirs.count(wire) != 1
+            or ours.count("let compat = self.serial_sftp(session_id).await?;") != 1):
+        raise RuntimeError("Manual merge needed: download eligibility changed")
+    return ours, base.replace(call, serial, 1), theirs.replace(wire, serial.replace("latin1", "wire_lane"), 1)
 
 
 def merge(repo, base, new, version):
-    # Only normalize version fields and the exact monitor visibility guard.
+    # Only normalize version fields and the known, exact bastion guards.
     # Git must still merge every other edit cleanly.
     if git(repo, "status", "--porcelain"):
         raise RuntimeError("Use a clean checkout")
@@ -83,7 +114,7 @@ def merge(repo, base, new, version):
         # The fork owns its workflows. Never import upstream changes to them.
         git(repo, "restore", "--source=HEAD", "--staged", "--worktree", "--", ".github")
         conflicts = set(git(repo, "diff", "--name-only", "--diff-filter=U").splitlines())
-        unknown = conflicts.difference(VERSION_FILES, {WORKBENCH})
+        unknown = conflicts.difference(VERSION_FILES, {WORKBENCH, DOWNLOAD})
         if unknown:
             raise RuntimeError("Manual merge needed: "+", ".join(sorted(unknown)))
         for filename in sorted(set(VERSION_FILES) | conflicts):
@@ -94,7 +125,9 @@ def merge(repo, base, new, version):
                 inputs = [subprocess.check_output(["git","show",f"{ref}:{filename}"],cwd=repo).decode()
                           for ref in ("HEAD", base, new)]
                 if filename == WORKBENCH:
-                    inputs = align_monitor_guard(*inputs)
+                    inputs = align_workbench_guards(*inputs)
+                elif filename == DOWNLOAD:
+                    inputs = align_download_guard(*inputs)
                 else:
                     inputs = [set_version(filename, source, version) for source in inputs]
                 with tempfile.TemporaryDirectory() as d:
