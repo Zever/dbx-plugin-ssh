@@ -8,7 +8,7 @@
   "compatibility": [
     {
       "pluginId": "io.dbx.ssh",
-      "version": "0.7.26-bastion.1",
+      "version": "0.7.27-bastion.1",
       "hostApi": ">=1.5.0"
     }
   ],
@@ -36,18 +36,18 @@
         "host.ai"
       ],
       "mcpTools": true,
-      "latestVersion": "0.7.26-bastion.1",
+      "latestVersion": "0.7.27-bastion.1",
       "versions": [
         {
-          "version": "0.7.26-bastion.1",
-          "releaseNotes": "基于官方 ssh-v0.7.25，仅适用于 Windows x64。",
+          "version": "0.7.27-bastion.1",
+          "releaseNotes": "基于官方 ssh-v0.7.26，仅适用于 Windows x64。",
           "artifacts": [
             {
               "target": "windows-x64",
               "signingKeyId": "zever.ssh.bastion.2026",
-              "size": 19476855,
-              "url": "./packages/0.7.26-bastion.1/io.dbx.ssh-0.7.26-bastion.1-windows-x64.dbxp",
-              "sha256": "c9c2adab8b85d7a6edab6fa90181b6eecde77539935de52e4b3dae6edaf809fb"
+              "size": 19676768,
+              "url": "./packages/0.7.27-bastion.1/io.dbx.ssh-0.7.27-bastion.1-windows-x64.dbxp",
+              "sha256": "a1d1384ce59fa473e409521f0d4d3e4c908de202439e0202700e5d447bcfea42"
             }
           ]
         }
