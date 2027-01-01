@@ -38,7 +38,15 @@ const LINE_ALLOWLIST: Record<string, number> = {
   // +154：#372 跨会话分屏接线（工具条一级分屏菜单、空窗格创建与定向选择、
   //      右键定向分屏、窗格替换选择器入口）+ 布局图格菜单；
   //      -25：#369 review 移除保存连接直拨（选择器只列存活会话）。
-  "./App.vue": 13090,
+  // +4：分屏「复制当前会话」入口接线（分屏菜单 / 选择器 / 空窗格 @clone + canCloneSession 解包）。
+  // +28：分屏选择器「已保存的连接」分节接线（listHostConnections 依赖、pickSaved 解包、
+  //      展示名/悬停提示助手、保存连接 v-for 与空态合并判断）。
+  // +62：分屏深度审查修复接线（主会话重命名 Esc、分屏外观/字体同步、滚轮缩放、中键粘贴、田字栏位）。
+  // +2：分屏二轮审查（布局选择器补齐差额格、窗格数变化同步 scrollback、Esc 关闭会话选择器）。
+  // +11：分屏三轮审查（右键分屏方向退出田字、广播粘贴逐端括号粘贴、最大化焦点还原/选择器可见）。
+  // +41：分屏五轮审查（窗格输入编码接线、文件拖放拦截与提示接线）。
+  // +187：分屏窗格命令建议/补全接线（活动窗格行缓冲、浮层 slot 与动态目标切换）。
+  "./App.vue": 13726,
   // 4960 基线 + 28 行：Docker sudo 模式七语文案（每语 4 个 key）
   // +21：只读连接 sudo 逐条确认弹窗七语文案。
   // +14：issue #360 sftpBatch.selectAll/invert 七语（每语 2 个 key）。
@@ -47,14 +55,20 @@ const LINE_ALLOWLIST: Record<string, number> = {
   // +9：W03 sftpBatch.deleteFailed 七语（每语 1 个 key + 2 条注释）。
   // +118：#372 分屏菜单 / 空窗格 / 定向选择 / 布局图格 / 保存连接七语；
   //       -21：#369 review 移除保存连接三键 ×7 语。
-  "./lib/i18n.ts": 5150,
+  // +7：分屏选择器「已保存的连接」七语新 key splitPaneSavedLabel（并改写提示文案）。
+  "./lib/i18n.ts": 5166,
   // +4：issue #361 分块本机落盘 local/save/{start,chunk,finish,cancel} mock 分支。
   // +31：W03 批量删除单 RPC mock（sftp/deleteMany / sudo/removeMany 逐路径
   //      摘除 + {deleted, failed} 契约 + 段边界助手 isMockPathAtOrUnder）。
   "./mockDbxHost.ts": 2455,
   // +3：issue #371 export-quick-commands 事件透传（emit 类型 + 转发）。
   "./components/SettingsDialog.vue": 1883,
-  "./composables/useCommandSuggestions.ts": 652,
+  // +49：分屏 IME fallback 生命周期两用例 + fakeTerminal 工厂。
+  "./composables/useSplitPanes.spec.ts": 1249,
+  "./composables/useCommandSuggestions.ts": 659,
+  // +15：分屏 macOS WebKit IME fallback 装配/释放（attachPaneInputFallback 可选
+  //      依赖 + runtime.disposeInputFallback 生命周期，吸收 dbx-plugin-remotex 0.1.9）。
+  "./composables/useSplitPanes.ts": 615,
 };
 
 /**

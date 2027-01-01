@@ -2,6 +2,7 @@
 import type { Ref } from "vue";
 import { randomUUID } from "../lib/uuid";
 import { SPLIT_GROUP_MAX } from "../lib/splitGroup";
+import { createPaneRuntime, type SplitFrameRouter } from "./useSplitFrameRouter";
 import type { SplitPaneInternal, SplitPaneRecord, UseSplitPanesDeps } from "./useSplitPanes";
 
 /** 分屏组开窗并发：避免 19 个 SSH 握手同时压垮 sidecar/堡垒机。 */
@@ -18,7 +19,7 @@ export interface SplitConnectionTarget {
 export interface SplitGroupOpenResult {
   opened: number;
   failed: Array<{ id: string; name: string; error: string }>;
-  /** 因超过 SPLIT_GROUP_MAX 或重复而未开窗的目标数。 */
+  /** 未开窗的目标数（主连接自身 / 重复 / 无 id / 超过上限）。 */
   skipped: number;
 }
 
@@ -27,7 +28,9 @@ export interface SplitGroupContext {
   panes: Ref<SplitPaneRecord[]>;
   splitOpen: Ref<boolean>;
   internals: Map<string, SplitPaneInternal>;
-  markPaneClosed: (paneId: string, message: string) => void;
+  /** 帧路由：新开会话登记进 sessionId 索引（后端改写会话 id 时重绑）。 */
+  router: SplitFrameRouter;
+  markPaneClosed: (paneId: string, message: string, state?: string) => void;
 }
 
 /**
@@ -38,7 +41,7 @@ export interface SplitGroupContext {
  * 标记未连接、或首次开会话失败时，经 deps.reopenConnection 回推凭据后重试一次。
  */
 export async function openSplitGroupPanes(ctx: SplitGroupContext, targets: SplitConnectionTarget[]): Promise<SplitGroupOpenResult> {
-  const { deps, panes, splitOpen, internals, markPaneClosed } = ctx;
+  const { deps, panes, splitOpen, internals, router, markPaneClosed } = ctx;
   const workbenchId = deps.workbenchId();
   const mainConnectionId = deps.connectionId();
   const result: SplitGroupOpenResult = { opened: 0, failed: [], skipped: 0 };
@@ -55,7 +58,7 @@ export async function openSplitGroupPanes(ctx: SplitGroupContext, targets: Split
   }
   const quota = Math.max(SPLIT_GROUP_MAX - 1 - panes.value.length, 0);
   const accepted = unique.slice(0, quota);
-  result.skipped = unique.length - accepted.length;
+  result.skipped = Math.max(targets.length - accepted.length, 0);
   if (!accepted.length) {
     if (result.skipped) deps.notify(deps.t("splitGroupSkipped", { count: result.skipped, max: SPLIT_GROUP_MAX }));
     return result;
@@ -66,6 +69,7 @@ export async function openSplitGroupPanes(ctx: SplitGroupContext, targets: Split
     const record: SplitPaneRecord = {
       id: paneId,
       sessionId,
+      terminalKey: sessionId,
       connectionId: target.id,
       ownerWorkbenchId: workbenchId,
       title: target.name?.trim() || target.id,
@@ -74,7 +78,9 @@ export async function openSplitGroupPanes(ctx: SplitGroupContext, targets: Split
       state: "connecting",
       error: "",
     };
-    internals.set(paneId, { record, runtime: { lastSequence: 0, pending: new Map(), replayInFlight: false } });
+    const internal: SplitPaneInternal = { record, runtime: createPaneRuntime(paneId) };
+    internals.set(paneId, internal);
+    router.bindSession(sessionId, internal);
     return { target, record, paneId, sessionId };
   });
   panes.value = [...panes.value, ...jobs.map((job) => job.record)];
@@ -93,8 +99,13 @@ export async function openSplitGroupPanes(ctx: SplitGroupContext, targets: Split
     try {
       let reopened = false;
       if (job.target.connected === false && deps.reopenConnection) {
+        // 回推凭据失败不阻断开会话尝试（凭据可能其实已就绪）；此处只记「已尝试」。
+        try {
+          await deps.reopenConnection(job.target.id);
+        } catch {
+          /* 仍尝试 openSession */
+        }
         reopened = true;
-        await deps.reopenConnection(job.target.id);
       }
       let info: { sessionId?: string } | undefined;
       try {
@@ -102,21 +113,55 @@ export async function openSplitGroupPanes(ctx: SplitGroupContext, targets: Split
       } catch (first) {
         // 凭据可能尚未回推到 sidecar（面板态陈旧）：补一次 reopen 后重试，仅一次。
         if (reopened || !deps.reopenConnection) throw first;
-        const ok = await deps.reopenConnection(job.target.id);
+        let ok = false;
+        try {
+          ok = await deps.reopenConnection(job.target.id);
+        } catch {
+          ok = false;
+        }
         if (!ok) throw first;
         info = await openSession(job);
       }
       const actual = info?.sessionId && typeof info.sessionId === "string" ? info.sessionId : job.sessionId;
       const internal = internals.get(job.paneId);
-      if (!internal) return; // 打开期间窗格已被用户关闭：后端会话由 closePane 路径负责
+      if (!internal || internal.record.sessionId !== job.sessionId) {
+        // 打开期间窗格已被关闭或替换：closePane 发出的 close 可能早于后端建会话，
+        // 这里补关实际返回的会话，避免后端会话泄漏。
+        if (actual) {
+          void deps.invoke("ssh/session/close", { sessionId: actual }).catch(() => undefined);
+        }
+        return;
+      }
+      if (internal.record.state !== "connecting") {
+        // 打开期间控制帧已把窗格落为 closed：不要用迟到的成功回包复活它。
+        if (actual) void deps.invoke("ssh/session/close", { sessionId: actual }).catch(() => undefined);
+        result.failed.push({
+          id: job.target.id,
+          name: job.record.title,
+          error: internal.record.error || deps.t("splitPaneDisconnected"),
+        });
+        return;
+      }
       internal.record.sessionId = actual;
+      internal.record.terminalKey = actual;
       internal.record.state = "connected";
+      if (actual !== job.sessionId) router.bindSession(actual, internal);
       const index = panes.value.findIndex((entry) => entry.id === job.paneId);
-      if (index >= 0) panes.value[index] = { ...panes.value[index], sessionId: actual, state: "connected" };
+      if (index >= 0) {
+        panes.value[index] = {
+          ...panes.value[index],
+          sessionId: actual,
+          terminalKey: actual,
+          state: "connected",
+        };
+      }
       result.opened += 1;
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : String(cause);
-      markPaneClosed(job.paneId, message);
+      const current = internals.get(job.paneId);
+      if (current && current.record.sessionId === job.sessionId) {
+        markPaneClosed(job.paneId, message);
+      }
       result.failed.push({ id: job.target.id, name: job.record.title, error: message });
     }
   };

@@ -138,6 +138,7 @@ WezTerm 的 ssh domain 支持 `spawn` 语义：在已认证 transport 上另开 
 | `ssh/status` | 健康自描述探针（无参）：`{ok: true, plugin: "io.dbx.ssh", maxTransferSize}`——`maxTransferSize` 即传输上限常量（16 GiB），无任何会话/连接副作用 |
 | `ssh/quickCommands/list`、`ssh/quickCommands/save`、`ssh/quickCommands/delete` | 全局快速命令管理（**legacy**：权威已迁宿主 `host.storage`，仅 `list` 作一次性搬迁种子，见下文） |
 | `ssh/terminal/batchInput` | 批量发送：把同一条命令写入多个已打开会话的交互终端（PTY 键盘语义），返回逐会话发送结果 |
+| `ssh/terminal/encodeText` | 终端输入文本编码纯转换（#374）：`{encoding, text}` → `{base64}`，无会话副作用，语义见「ssh/terminal/encodeText」节 |
 | `ssh/batchBar/state`（notify） | 批量发送命令条的跨工作台状态同步：工作台把 `{ source, draft, quickPickId, open }` 以通知送达 sidecar，sidecar 原样以同名事件广播给所有插件 webview，各端按 `source` 过滤自己的回声；纯转发不落存储，旧版 sidecar 未注册时调用方静默降级 |
 | `local/terminal/start`、`local/terminal/resize`、`local/terminal/replay` | 本地终端：sidecar 所在机器的交互式登录 shell（工作台显式入口触发，见「本地终端」节；`start` 支持显式 `shell`、继承/指定的 `cwd` 与追加的 `env` 环境变量） |
 | `local/shells/list` | 本机可启动 shell 清单（用户登录 shell 置顶，含 `isDefault`/`isUserShell`/`injectable` 标记——最后一项表示该 shell 是否支持 integration 注入，不支持的在选择器中灰掉开关；Unix 读 `/etc/shells`+`dscl`，Windows 枚举 PATH 下的 pwsh/PowerShell/cmd/wsl），工作台 shell 选择器数据源 |
@@ -195,7 +196,7 @@ WezTerm 的 ssh domain 支持 `spawn` 语义：在已认证 transport 上另开 
 
 ## 运行时设置
 
-`ssh/settings/get` 返回当前编排配置（密钥仅以布尔标记呈现，绝不下发明文；传 `revealSecrets: true` 时额外回显本连接配置的 `sudoPassword` / `totpSecret` 原始串（多密钥原文），供工作台设置弹窗预填已存原值——该参数仅工作台使用，MCP 通道不暴露，缺省响应与此前完全一致；另附 `quickSudoProfileId` / `quickSudoProfileName` 报告生效的全局配置绑定（`sudo_source=global` 时含连接表单引用解析结果），未绑定为空串，`sudoSource`（`custom` / `global` / `off`，生效来源），以及 `agentTerminalMode`（`off` / `auto` / `strict`，AI 终端同步模式，见下节））；`ssh/settings/set` 另接受可选 `rememberedCommands`（字符串数组全量替换连接级免审批清单，校验规则见「审批记忆」节，破坏性行拒绝且错误信息带行号，缺省不改变）；`ssh/settings/get` 响应含 `rememberedCommands`。`ssh/settings/set` 接受 `quickSudo`、`sudoUsePty`、`sudoPassword`（空串=清除回退登录密码）、`totpSecret`、`authFlowMode`、`passwordPromptHint`、`totpPromptHint`、可选 `agentTerminalMode`（非法值报错，缺省不改变），以及可选 `quickSudoProfileId`（非空须引用存在的全局配置并持久化绑定，空串解除绑定，缺省不改变；挑选配置会将连接的 `sudo_source` 切到 `global`，解除时 `global` 回落 `custom`）。更新通过共享编排锁立即作用于该连接的**所有存活会话**——终端自动应答与远程 exec 调用在下一次提示时即用新值（对齐每次输出动态 resolve 的语义）；终端侧监视器随每次设置/配置更新按当前连接状态**重新挂载**：连接时未配置凭据（如密钥认证连接）或 Quick Sudo 处于关闭的会话，在运行时配置密码/TOTP 或重新打开开关后立即开始自动应答，无需重连。`sudoPassword` 等字段级覆盖是 sidecar 本地值，sidecar 重启或重开连接后恢复宿主下发的配置，而 `quickSudoProfileId` 绑定与 `agentTerminalMode` 持久化在插件数据目录、重启保留（0.4.49 起，见「AI 终端同步执行」）。工作台工具栏提供设置弹窗；`agentTerminalMode` 与 `rememberedCommands` 已镜像进宿主 `host.storage` 作云同步载荷（存储迁移批 2，sidecar 仍即时权威，见 `IMPL_PLAN_STORAGE_SYNC.zh-CN.md`）。宿主连接表单通过 manifest 字段提供持久化配置入口：`sudo_source`（三选一 `custom` 本连接 / `global` 全局配置 / `off` 停用；旧连接缺省时按 `quick_sudo` 布尔映射）、`sudo_profile`（仅 `global` 时显示，声明 `options_action: sudo/profiles/options` 由宿主渲染为动态下拉，无该扩展能力的宿主保留文本回退）、`sudo_password`、`sudo_use_pty`（仅 `custom` 时显示）、2FA 编排四件套 `totp_secret`、`auth_flow_mode`、`password_prompt_hint`、`totp_prompt_hint`（`global` 时隐藏——凭据来源整体由全局配置接管；`custom`/`off` 时 `auth_flow_mode` 常显以服务登录期 keyboard-interactive，`totp_secret`/`totp_prompt_hint` 仅在自动回码的两种 OTP 模式（`password_then_otp`/`password_plus_otp`）下出现，`password_prompt_hint` 与 TOTP 字段同集并紧随其后——2FA 关闭时整组折叠，不再残留孤立的密码提示词行）、超时与 keepalive、`set_env`（会话环境变量）、`remote_command`（会话命令，两者详见「会话环境与会话命令（SetEnv / RemoteCommand）」）、`triggers`（自动交互触发器）与 `password_command` / `passphrase_command`（外部密码管理器，三者详见「自动交互触发器（Expect）与外部密码管理器」）。注意：跳板链 `jump_hosts` **没有 manifest 表单字段**——它仅经会话导入写入连接的 `external_config.jump_hosts`（见「会话导入：流式预览与脱敏规范化导出」节），隧道/代理/跳板转发一律走 DBX 宿主传输层（不重复宿主能力），表单层无跳板配置入口。
+`ssh/settings/get` 返回当前编排配置（密钥仅以布尔标记呈现，绝不下发明文；传 `revealSecrets: true` 时额外回显本连接配置的 `sudoPassword` / `totpSecret` 原始串（多密钥原文），供工作台设置弹窗预填已存原值——该参数仅工作台使用，MCP 通道不暴露，缺省响应与此前完全一致；另附 `quickSudoProfileId` / `quickSudoProfileName` 报告生效的全局配置绑定（`sudo_source=global` 时含连接表单引用解析结果），未绑定为空串，`sudoSource`（`custom` / `global` / `off`，生效来源），以及 `agentTerminalMode`（`off` / `auto` / `strict`，AI 终端同步模式，见下节））；`ssh/settings/set` 另接受可选 `rememberedCommands`（字符串数组全量替换连接级免审批清单，校验规则见「审批记忆」节，破坏性行拒绝且错误信息带行号，缺省不改变）；`ssh/settings/get` 响应含 `rememberedCommands`。`ssh/settings/set` 接受 `quickSudo`、`sudoUsePty`、`sudoPassword`（空串=清除回退登录密码）、`totpSecret`、`authFlowMode`、`passwordPromptHint`、`totpPromptHint`、可选 `agentTerminalMode`（非法值报错，缺省不改变），以及可选 `quickSudoProfileId`（非空须引用存在的全局配置并持久化绑定，空串解除绑定，缺省不改变；挑选配置会将连接的 `sudo_source` 切到 `global`，解除时 `global` 回落 `custom`）。更新通过共享编排锁立即作用于该连接的**所有存活会话**——终端自动应答与远程 exec 调用在下一次提示时即用新值（对齐每次输出动态 resolve 的语义）；终端侧监视器随每次设置/配置更新按当前连接状态**重新挂载**：连接时未配置凭据（如密钥认证连接）或 Quick Sudo 处于关闭的会话，在运行时配置密码/TOTP 或重新打开开关后立即开始自动应答，无需重连。`sudoPassword` 等字段级覆盖是 sidecar 本地值，sidecar 重启或重开连接后恢复宿主下发的配置，而 `quickSudoProfileId` 绑定与 `agentTerminalMode` 持久化在插件数据目录、重启保留（0.4.49 起，见「AI 终端同步执行」）。工作台工具栏提供设置弹窗；`agentTerminalMode` 与 `rememberedCommands` 已镜像进宿主 `host.storage` 作云同步载荷（存储迁移批 2，sidecar 仍即时权威，见 `IMPL_PLAN_STORAGE_SYNC.zh-CN.md`）。宿主连接表单通过 manifest 字段提供持久化配置入口：`sudo_source`（三选一 `custom` 本连接 / `global` 全局配置 / `off` 停用；旧连接缺省时按 `quick_sudo` 布尔映射）、`sudo_profile`（仅 `global` 时显示，声明 `options_action: sudo/profiles/options` 由宿主渲染为动态下拉，无该扩展能力的宿主保留文本回退）、`sudo_password`、`sudo_use_pty`（仅 `custom` 时显示）、2FA 编排四件套 `totp_secret`、`auth_flow_mode`、`password_prompt_hint`、`totp_prompt_hint`（`global` 时隐藏——凭据来源整体由全局配置接管；`custom`/`off` 时 `auth_flow_mode` 常显以服务登录期 keyboard-interactive，`totp_secret`/`totp_prompt_hint` 仅在自动回码的两种 OTP 模式（`password_then_otp`/`password_plus_otp`）下出现，`password_prompt_hint` 与 TOTP 字段同集并紧随其后——2FA 关闭时整组折叠，不再残留孤立的密码提示词行）、超时与 keepalive、`terminal_encoding`（终端字符编码 `utf-8`/`gbk`/`gb18030`，默认 `utf-8`，语义见「ssh/terminal/encodeText」节）、`set_env`（会话环境变量）、`remote_command`（会话命令，两者详见「会话环境与会话命令（SetEnv / RemoteCommand）」）、`triggers`（自动交互触发器）与 `password_command` / `passphrase_command`（外部密码管理器，三者详见「自动交互触发器（Expect）与外部密码管理器」）。注意：跳板链 `jump_hosts` **没有 manifest 表单字段**——它仅经会话导入写入连接的 `external_config.jump_hosts`（见「会话导入：流式预览与脱敏规范化导出」节），隧道/代理/跳板转发一律走 DBX 宿主传输层（不重复宿主能力），表单层无跳板配置入口。
 
 ## AI 终端同步执行（agent terminal mode）
 
@@ -351,7 +352,7 @@ sidecar 方法提供）。
 - **remote（-R）**：sidecar 先向服务端发 `tcpip-forward` 全局请求（拒绝即 start 报错，`AllowTcpForwarding no` 的服务器在此处失败）；`listenPort: 0` 时由服务端挑选端口并以 `boundPort` 回报。服务端侧入站连接以 `forwarded-tcpip` 通道送达，sidecar 的客户端 handler 按连接维度的转发表（`(listen_host, bound_port) → target`，含归一化与通配端口回退匹配）在**客户端机器**拨目标地址并双向转发。停止时发 `cancel-tcpip-forward` 并摘除表项。
 - **dynamic（-D）**：sidecar 在客户端本地监听 SOCKS5，接受无认证 `CONNECT`，目标可为 IPv4、IPv6 或域名；域名原样交给 SSH 服务端通过 `direct-tcpip` 解析和拨号。`BIND`、`UDP ASSOCIATE`、不含无认证方法的握手均按 SOCKS5 返回拒绝；握手 10 秒超时。默认监听回环地址，其他地址须用户显式填写。浏览器/DBX 代理可手动使用列表中的 `SOCKS5 host:boundPort`。
 - **输入校验与冲突预检**：listen/target 主机接受 IPv4、IPv6（`[...]` 括号剥除）与主机名标签；嵌入式端口/scheme（`host:8080`、`http://…`）、`999.1.1.1` 这类伪 IP、本地映射的 `*` 通配均拒绝（空 listenHost 缺省回环）。`start` 在 bind/`tcpip-forward` 之前做监听端点冲突预检：同显式端口（0 = 自动挑选永不冲突）、主机相同或任一侧通配（`*`/`0.0.0.0`/`::`/空）即报 `Listen endpoint … is already forwarded by mapping …`；local 与 dynamic 共享本机监听端口，跨连接互相冲突；remote 仅与同一连接的 remote 冲突。工作台面板同规则预检并在表单内联提示。
-- `stop` 语义：后台任务全部 abort（含已建立的转发连接），registry 立即摘除；对同一 id 重复 stop 报 `not found` 错误。会话映射随终端会话结束；独立映射持续到用户停止、连接断开或 SSH 传输失效，并在最后一条映射结束时关闭专用传输。
+- `stop` 语义：后台任务全部 abort（含已建立的转发连接），registry 立即摘除；对同一 id 重复 stop 报 `not found` 错误。会话映射随终端会话结束——含不经 `ssh/session/close` 的自发结束（网络断开、远端 shell 退出，#373）：读循环收尾与 `close_session` 同序清理，监听口随 abort 释放、状态广播 `stopped`，重连后的自动启用不再被僵尸活跃行挡住；独立映射持续到用户停止、连接断开或 SSH 传输失效，并在最后一条映射结束时关闭专用传输。
 - 事件 `ssh/forward/state` 为状态广播（starting/active/error/stopped），工作台面板（`PortForwardDialog.vue`，自订阅该事件）据此就地刷新；list 为准、事件为加速。
 
 ## 会话环境与会话命令（SetEnv / RemoteCommand）
@@ -378,10 +379,14 @@ sidecar 方法提供）。
 
 Quick Sudo（`sudo: true`）提供 sudo 远程执行服务：
 
-- 命令以 `sudo -S -p '' sh -c '…'` 执行，密码写入 stdin（优先 `connection_secrets.sudo_password`，缺省回退登录密码）；未配置密码时回退 `sudo -n`（NOPASSWD 或已缓存时间戳）。
+- **权限探测**（每会话一次，结果缓存在会话上，Quick Sudo 设置更新后重探）：会话的首条 sudo 车道命令先以普通 exec 跑 `id -u` 加 `sudo -n true`（约 10ms，永不提问）——登录用户已是 root 则命令**不加 sudo 直接执行**（不碰凭据，未安装 sudo 的主机同样可用）；sudo 免密（NOPASSWD）则走 `sudo -n`（不灌密码、不消耗验证码；若某条命令仍要密码——sudoers `PASSWD` 例外——自动改走 Quick Sudo 重跑一次，sudo 在启动命令前已退出，重跑安全）；其余情况才由 Quick Sudo 应答。探测失败按旧行为（Quick Sudo 编排）执行并同样缓存，不让环境异常的会话每次 sudo 都多付一次探测。
+- 凭据车道命令以 `sudo -S -p '[sudo] password: ' sh -c 'echo <随机标记>; …'` 执行（两条车道同一命令行），密码写入 stdin（优先 `connection_secrets.sudo_password`，缺省回退登录密码）；未配置密码时回退 `sudo -n`（NOPASSWD 或已缓存时间戳）。**标记之前是认证阶段，标记之后才是命令输出**：提示词、回显与 PAM 杂音不会混进结果（旧实现靠剥行首提示词，管道车道则用 `-p ''` 把提问藏起来——被藏起来的提问正是卡死不可见的原因）。
+- **认证阶段有界**：标记之前若停在一个本连接不会应答的提问上超过 10s（`SUDO_AUTH_STALL_TIMEOUT`），或自 exec 开始 30s 内（`SUDO_AUTH_PHASE_TIMEOUT`，扣除等待下一验证码窗口的推迟时间）始终未出标记，立即以 `sudo authentication stalled: …` 失败并点名受阻因子（2FA 自动应答关闭 / 未配置 TOTP 密钥 / 密码之后又见密码形提问），不再等满命令超时，也不再误报「远端命令可能仍在运行」。标记出现后不再做提示匹配——命令自身输出里的 `password:` 文本不会被当作提问回填凭据。
+- **密码形提问靠位置分辨**：PAM 的 OTP 模块多以 `PAM_PROMPT_ECHO_OFF` 提问，sudo 以 `-p` 文本渲染，与密码提问同形。管道车道预灌的因子（密码、验证码）与先后出现的提问一一对号、不作答；密码已付之后再出现的密码形提问判为下一个提问（OTP）——有密钥且模式允许则回验证码，否则按上一条快速失败。
+- **插件自身的 sudo 车道复用会话级持久特权 shell**：SFTP sudo 文件族（`sudo/*`，含 UploadSudo 的提交与权限镜像、DownloadSudo 的暂存）、`sftp/extract`（`sudo: true`）的远端探测以及 Docker 面板的 sudo 重采，不再每条命令起一次 `sudo`，而是在会话首次需要时按权限车道拉起一个常驻特权 shell（凭据车道 `sudo -S -p '[sudo] password: ' sh -c '<循环>'`，免密车道 `sudo -n sh -c '<循环>'`；拉起即一次 Quick Sudo 认证，2FA 主机上含一次验证码），此后每条命令都写进这个 shell 执行——**每会话一次认证，而不是每条命令一次**。终端里手动 `sudo` 过的时间戳按 tty 记账、新的 exec 通道借不到（见下文 `sudo_source` 条），持久 shell 就是「已经 sudo 过、后续自动通过」的等价实现。命令行协议 `<key> <tag> <命令>`：`key` 由特权 shell 启动时自行生成（内核随机 UUID，缺失时回退 `/dev/urandom`），经启动标记后的 `__DBX_KEY__` 输出行交给 sidecar，**不出现在任何进程参数里**（进程参数全主机可读）；不带它的行一律忽略（免密主机上残留的预灌密码 / 验证码行因此无害）。`tag` 是每条命令的随机值；shell 先回 `__DBX_ACK__ <tag>`，命令结束回 `__DBX_DONE__ <tag> <rc>`，两者之间是命令输出。每条命令在独立子 shell 里以 `</dev/null` 执行（`cd`、变量、`trap`、`exit` 不会泄漏到下一条，命令也读不到协议行）；`stty -echo -icanon` 先于启动标记执行，PTY 车道（含 `use_pty`）上约 128KiB 一行的写入命令因此不受规范模式 4095 字节行上限约束；PTY 车道上 shell 还会先把这个终端设备收归 root（`chown 0:0`、`chmod 600`）再公布 key——能写进这个 shell 的 stdin 就能以 root 执行命令，登录用户与 `tty` 组在会话存续期间不得再碰得到它（Linux 上 sshd / sudo 建的 pty slave 本就是 root 所有，这一步是给会把 pty 交给登录用户的平台兜底；拿不到 tty 的平台与 pipe 车道不受影响）。**排队与失败语义**：同会话的内部 sudo 命令在 shell 上串行排队；shell 被一条长命令（`compose up`、大文件的下载暂存）占着时，未配置 TOTP 的主机等 2 秒（`SUDO_SHELL_QUEUE_GRACE`）后这条命令改走一次性 exec（与引入持久 shell 之前完全一致，不多花任何认证），配置了 TOTP 的主机则等到命令自身超时再报 `Timed out waiting for this session's privileged shell: another sudo command is still running in it. Retry once that command has finished.`（再来一次认证要消耗一个验证码，宁可等）。shell 在 ACK 之前丢失（会话策略、管理员 kill）——命令尚未开始，自动拉起新 shell 重跑一次；ACK 之后丢失——立即报 `The privileged shell ended while the command was running; its result is unknown - check on the host before retrying`，不重跑；命令超时 / 取消照旧报错并拆掉 shell，下一条命令重新拉起；拉起失败（密码 / 验证码错误）原样报错、不留 shell 进程。命令的子进程比 shell 活得久时（shell 被杀而子进程仍握着通道），该命令等到自身超时为止，与一次性 exec 相同。会话关闭即发送退出行并关闭通道，不留远端进程；Quick Sudo 设置变更只重置权限探测，不丢弃已认证的 shell。**工作台 `ssh/exec`（含 `sudo: true`）与 AI/MCP 终端通道不走持久 shell**，仍是一条命令一次 exec（用户命令可能很长，shell 必须留给文件操作）；MCP `ssh_exec_sudo` 自带编排实例，同理。
 - 执行期间持续监控提示流，识别密码 / TOTP / 组合提示（内置中英文模式，可用 `external_config.password_prompt_hint`、`totp_prompt_hint` 自定义），并依据 `external_config.auth_flow_mode`（`off` / `password_only` / `password_plus_otp` / `password_then_otp`）自动应答。`off`（0.4.77 起连接表单默认）永不自动回 OTP 验证码（登录 keyboard-interactive、sudo watcher、组合提示三条路径一致，密码类提示照常应答，纯 OTP 凭据不再武装监视器）；存量连接字段缺省时仍按 `password_then_otp` 生效，不受新默认值影响。
-- TOTP 密钥来自 `connection_secrets.totp_secret`，支持 `otpauth://totp/…` URI、base32 密钥或 4–10 位静态码；按 RFC 6238（SHA1/SHA256/SHA512，6–8 位）现场计算验证码。多个密钥按行/分号分隔，轮换选择规则：未被提交过（含仍在重放窗口内）的验证码优先、剩余有效期 ≥5s 者优先、最久未被选中的密钥优先（选择历史进程内保留 24h，跨 TOTP 窗口继续 A→B→C 轮换，不会每到新窗口就回到第一条）、剩余有效时长最长者优先，配置顺序兜底。**同一验证码在提交后的重放窗口（自身有效窗 + ±1 步长）内不会被再次注入**——服务器普遍接受相邻窗口验证码，重复提交必然失败；选择阶段就会跳过仍处于重放窗口内的码并落到下一条可用密钥，真正无码可用时不再重放旧码，并在编排日志标注 `otp auto-answer deferred/skipped`。**exec 车道（`ssh/exec{sudo}` 与 SFTP sudo 文件操作）遇到被重放保护挡住的 OTP 提示时不会把提示晾到超时**：等待到下一个 TOTP 窗口边界（+1s）后用新码补答，必要时把该次 exec 的截止时间顺延一个窗口（至多一次，宽限 `OTP_DEFER_GRACE`=70s）；下一窗口仍超出宽限（静态码无法轮转、密钥与主机不匹配等）则立即失败并说明原因。使用/防重放/轮换历史三本台账驻留 **sidecar 进程全局**（按 **目标作用域** `user@host:port` + 密钥 SHA-256 指纹 + 窗口 + 验证码键控，只存指纹不存密钥；轮换历史只记 `作用域|指纹 -> 最后选中时刻`，24h 后清理），跨 exec 调用、跨终端会话共享——MCP `ssh_exec_sudo` 每次调用独立解析编排实例，轮换状态依然连续；作用域隔离使共用同一密钥的多个连接互不吞码（A 机烧掉的码在 B 机仍可提交）；静态码的 usage 记账不随 `now+窗口` 漂移（键控不含时间戳）。sidecar 重启即清零。
-- `external_config.sudo_source` 选择凭据来源：`custom` 本连接凭据（默认）、`global` 全局 Quick Sudo 配置（`sudo_profile` 按名称或 id 引用，未解析到时回落工作台绑定，再退化为本连接凭据，连接不失败）、`off` 停用；旧连接缺省时按 `quick_sudo` 布尔映射（true→`custom`、false→`off`）。`sudo_use_pty` 可为需要 TTY 的 PAM 栈请求 PTY（默认关闭，此时提示走 stderr；`global` 模式下配置自带的 PTY 偏好优先）。注意 sudo 的时间戳按 tty（无 tty 时按父进程）记账，**跨 exec 通道不共享**：每个 SFTP sudo 文件操作都会重新认证一次，这也是 exec 车道需要下一窗口补答的原因。
+- TOTP 密钥来自 `connection_secrets.totp_secret`，支持 `otpauth://totp/…` URI、base32 密钥或 4–10 位静态码；按 RFC 6238（SHA1/SHA256/SHA512，6–8 位）现场计算验证码。多个密钥按行/分号分隔，轮换选择规则：未被提交过（含仍在重放窗口内）的验证码优先、剩余有效期 ≥5s 者优先、最久未被选中的密钥优先（选择历史进程内保留 24h，跨 TOTP 窗口继续 A→B→C 轮换，不会每到新窗口就回到第一条）、剩余有效时长最长者优先，配置顺序兜底。**同一验证码在提交后的重放窗口（自身有效窗 + ±1 步长）内不会被再次注入**——服务器普遍接受相邻窗口验证码，重复提交必然失败；选择阶段就会跳过仍处于重放窗口内的码并落到下一条可用密钥，真正无码可用时不再重放旧码，并在编排日志标注 `otp auto-answer deferred/skipped`。**exec 车道（`ssh/exec{sudo}` 与持久特权 shell 的拉起）遇到被重放保护挡住的 OTP 提示时不会把提示晾到超时**：等待到下一个 TOTP 窗口边界（+1s）后用新码补答，必要时把该次 exec 的截止时间顺延一个窗口（至多一次，宽限 `OTP_DEFER_GRACE`=70s）；下一窗口仍超出宽限（静态码无法轮转、密钥与主机不匹配等）则立即失败并说明原因。使用/防重放/轮换历史三本台账驻留 **sidecar 进程全局**（按 **目标作用域** `user@host:port` + 密钥 SHA-256 指纹 + 窗口 + 验证码键控，只存指纹不存密钥；轮换历史只记 `作用域|指纹 -> 最后选中时刻`，24h 后清理），跨 exec 调用、跨终端会话共享——MCP `ssh_exec_sudo` 每次调用独立解析编排实例，轮换状态依然连续；作用域隔离使共用同一密钥的多个连接互不吞码（A 机烧掉的码在 B 机仍可提交）；静态码的 usage 记账不随 `now+窗口` 漂移（键控不含时间戳）。sidecar 重启即清零。
+- `external_config.sudo_source` 选择凭据来源：`custom` 本连接凭据（默认）、`global` 全局 Quick Sudo 配置（`sudo_profile` 按名称或 id 引用，未解析到时回落工作台绑定，再退化为本连接凭据，连接不失败）、`off` 停用；旧连接缺省时按 `quick_sudo` 布尔映射（true→`custom`、false→`off`）。`sudo_use_pty` 可为需要 TTY 的 PAM 栈请求 PTY（默认关闭，此时提示走 stderr；`global` 模式下配置自带的 PTY 偏好优先）。注意 sudo 的时间戳按 tty（无 tty 时按父进程）记账，**跨 exec 通道不共享**：一条命令一次 exec 的工作台 `ssh/exec{sudo}` 每次都会重新认证（终端里 sudo 过也不算），这也是 exec 车道需要下一窗口补答的原因；插件自身的 sudo 车道则靠会话级持久特权 shell 绕开这一点（见上条）。
 - 检测到 `sorry, try again` 等认证失败标记立即报错；认证应答最多三轮。sudo 执行成功后按连接启动 `sudo -nv` 保活循环：每 4 分钟（`SUDO_KEEPALIVE_INTERVAL`）校验/续期时间戳，连续 2 次（`SUDO_KEEPALIVE_MAX_FAILURES`）校验失败自动停止（时间戳已失效，下次 sudo 执行会重新注册）；同一连接只保留一个循环，连接断开或会话清理时确定性中止。
 - 只读连接默认拒绝 sudo 执行。连接显式开启 `allow_read_only_sudo` 后，仅工作台 `ssh/exec` 携带 `readOnlySudoConfirmed: true`（前端已展示命令并由用户确认）时放行；SFTP sudo、Docker、extract 与其它内部 sudo 车道仍走 `exec` 的硬拒绝，不受该开关影响。密码与 TOTP 密钥仅停留在 sidecar 内存中，不下发工作台。
 
@@ -453,7 +458,9 @@ Quick Sudo（`sudo: true`）提供 sudo 远程执行服务：
 公共参数：每个方法都必填 `sessionId`（string，会话 id），下文参数表不再重复列出。共同错误情形：
 
 - 只读连接拒绝全部写操作（`touch` / `write` / `mkdir` / `remove` / `removeAll` / `chmod` / `rename`），错误信息与 SFTP 写操作一致；
-- sudo 不可用（未配置密码且 `sudo -n` 失败、密码 / TOTP 认证失败、超过应答轮次）立即报错；
+- 权限车道按「Quick Sudo 远程执行」节的权限探测选择：登录用户已是 root 时不经 sudo 直接执行，sudo 免密时走 `sudo -n`，其余由 Quick Sudo 应答；
+- sudo 不可用（未配置密码且 `sudo -n` 失败、密码 / TOTP 认证失败、超过应答轮次）立即报错；认证阶段停在本连接不会应答的提问上，至多 10s 即以 `sudo authentication stalled: …` 报错并点名受阻因子（此前会等满各方法的超时，并误报为命令超时）；
+- 这些方法跑在会话级持久特权 shell 里（每会话一次认证）：shell 在命令执行中途丢失时报 `The privileged shell ended while the command was running; its result is unknown - check on the host before retrying`；shell 被同会话另一条长命令占着时，未配置 TOTP 的连接在 2s 后改走一次性 exec，配置了 TOTP 的连接等到超时后报 `Timed out waiting for this session's privileged shell: …`（命令未开始，可重试）。详见「Quick Sudo 远程执行」节；
 - 路径不存在按各方法说明处理（`exists` 返回 `false`，其余报错）。
 
 ### sudo/stat
@@ -974,6 +981,8 @@ MCP 面同名工具已随 #203 瘦身移出——容器巡检/生命周期走 `s
 
 终端输出保留 2 MiB 环形缓存。前端检测到序号缺口后停止乱序输出并调用 `ssh/terminal/replay`。文件传输采用逐块 RPC 确认，不依赖广播队列可靠送达。
 
+`ssh/terminal/in|out` 帧内始终是**原始 PTY 字节**（8-bit 透明）：zmodem/trzsz 带内文件传输与后端 ZMODEM 哨兵检测都依赖这一点。终端字符编码（GBK/GB18030）的解码/编码由前端在渲染边界完成（输入编码经 `ssh/terminal/encodeText`，见该节），后端不转码。
+
 ### VNC 帧补丁（`vnc/frame/{sessionId}`）
 
 VNC 远程桌面的帧缓冲更新以 patch 帧推送：`44 字节头 | RGBA 像素负载`，所有字段一律**小端（LE）**——与 `ssh/terminal/out` 的大端序号刻意不同（逐字段对齐 NyaTerm 的 patch 协议）。字段序与偏移：
@@ -1292,6 +1301,33 @@ isRegex, caseSensitive, enabled, createdAt, updatedAt }] }`（`createdAt` 升序
 | `appendNewline` | bool | 否 | 默认 `true`，末尾追加回车即执行 |
 
 返回 `{ results: [{ sessionId, success, error? }], sent, failed }`：会话不存在、输入队列满/关闭记为该目标 `failed`（带 `error` 文本），不影响其他目标。发送语义等同用户键盘输入，命令原文不做 shell 转义；只读连接不拦截（与终端手敲一致）。
+
+### ssh/terminal/encodeText
+
+终端输入文本编码转换（issue #374）：把 UTF-8 文本按指定终端编码编为字节，供前端把
+用户键入/粘贴的非 ASCII 输入送回 `ssh/terminal/in/{sessionId}` 原始输入通道。纯字符串
+转换，不触碰任何会话与 PTY。
+
+| 参数 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `encoding` | string | 是 | `utf-8` / `gbk` / `gb18030`（白名单外报错） |
+| `text` | string | 是 | 待编码原文，上限 256 KiB（与 `batchInput` 同限） |
+
+返回 `{ base64 }`：编码后字节的 base64。`utf-8` 即恒等编码（与 `TextEncoder` 一致）；
+`gbk` / `gb18030` 按 encoding_rs 对应编码器编码，不可映射字符按 WHATWG 规则落数字
+字符引用（`&#NNNN;`）。
+
+**终端字符编码语义**（连接级 `terminal_encoding`，manifest SSH 高级项，落
+`external_config`，`utf-8`/`gbk`/`gb18030`，默认 `utf-8`；工作台另提供会话内右键临时
+切换）：
+
+- 输出：`ssh/terminal/out` 帧保持**原始 PTY 字节**——zmodem/trzsz 带内传输与后端
+  ZMODEM 哨兵检测依赖 8-bit 透明，后端不做转码；前端在渲染边界按所选编码流式解码
+  （`gbk`/`gb18030` 统一按 GB18030 超集解码，与浏览器 `TextDecoder` 行为一致）。
+- 输入：纯 ASCII 输入直走原通道（GBK ASCII 兼容）；含非 ASCII 的键入/粘贴先经本方法
+  编码再入队；zmodem/trzsz 传输期间输入走传输 filter 原始路径，不经过编码转换。
+- 已知限制：后端观察者（expect 触发、自动 sudo 应答、录制 observe）按字节 UTF-8
+  解码，ASCII 提示词（`Password:` 等）不受影响，中文提示词识别降级。
 
 ### 断点续传（sftp/upload/start resumeTaskId、sftp/download/start offset、sftp/transfer/resumable）
 

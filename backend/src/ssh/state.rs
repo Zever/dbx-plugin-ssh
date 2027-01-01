@@ -24,6 +24,15 @@ pub(super) struct SessionEntry {
     /// Live Quick Sudo / 2FA orchestration, updatable at runtime through
     /// `ssh/settings/set` and shared by the terminal and exec paths.
     pub(super) orchestration: Arc<RwLock<SudoAuth>>,
+    /// Privilege lane for sudo-lane commands, probed once per session with
+    /// [`sudo_lane::SUDO_LANE_PROBE`] and cleared when Quick Sudo settings
+    /// change. `None` = not probed yet.
+    pub(super) sudo_lane: Mutex<Option<sudo_lane::SudoLane>>,
+    /// Persistent privileged shell for the session's sudo-lane commands
+    /// (`exec::SudoShell`): sudo authenticates once, later commands run
+    /// inside it. `None` until the first such command and after every
+    /// teardown; the lock serialises the commands run on it.
+    pub(super) sudo_shell: Arc<AsyncMutex<Option<exec::SudoShell>>>,
     /// In-terminal Quick Sudo watcher. Shared so `sync_auto_sudo` can attach
     /// or detach it at runtime (a password configured after the session was
     /// opened, or the Quick Sudo toggle, must apply without reconnecting);
@@ -236,12 +245,13 @@ pub(super) struct DownloadState {
     /// remote staging temp file that must be removed on finish, cancel,
     /// error and session close (`sudo_download::discard_tmp`).
     pub(super) sudo_tmp: Option<String>,
-    /// 单文件下载生效编码为 latin-1（M28-B）：size 探测与分块读取按
-    /// `has_wire_lane` 判裸包车道——latin-1 的 wire 域字面 `%` 已自转义，
-    /// `%XX` 唯一解读是转义还原；auto 车道列表 uri 字面 `%` 未自转义
-    /// （D-7），一律走高层客户端（字面量语义与列表一致）。树/sudo 任务
-    /// 不经此字段分支（树按 `TreeDownloadState.latin1`，sudo 走独立车道）。
-    pub(super) latin1: bool,
+    /// 单文件下载生效编码为固定编码 latin-1 / gbk / gb18030（M28-B；
+    /// #374 扩展家族）：size 探测与分块读取按 `has_wire_lane` 判裸包
+    /// 车道——固定编码的 wire 域字面 `%` 已自转义，`%XX` 唯一解读是转义
+    /// 还原；auto 车道列表 uri 字面 `%` 未自转义（D-7），一律走高层客户
+    /// 端（字面量语义与列表一致）。树/sudo 任务不经此字段分支（树按
+    /// `TreeDownloadState.wire_lane`，sudo 走独立车道）。
+    pub(super) wire_lane: bool,
     /// 下载限速（issue #66）：start 时对偏好 `transfer_download_limit_kib`
     /// 的一次性快照（0=不限速）。整个任务沿用快照值——改动对下一个下载
     /// 任务生效，进行中的任务不受中途修改影响。sudo 下载车道本期不限速。
@@ -395,10 +405,11 @@ pub(super) struct TreeDownloadState {
     pub(super) files_done: u64,
     pub(super) skipped: u64,
     pub(super) failures: Vec<Value>,
-    /// latin-1 连接标记：files 的 remote_path 是 wire 形式（raw 扫描），
-    /// 逐文件读取必须走裸包车道——高层客户端按 UTF-8 open 字节名路径必
-    /// NO_SUCH_FILE（真机 smoke 曝露的第四层 wire 缺口）。
-    pub(super) latin1: bool,
+    /// 固定编码（latin-1 / gbk / gb18030）连接标记：files 的 remote_path
+    /// 是 wire 形式（raw 扫描），逐文件读取必须走裸包车道——高层客户端
+    /// 按字面量 open 路径必 NO_SUCH_FILE（真机 smoke 曝露的第四层 wire
+    /// 缺口）。
+    pub(super) wire_lane: bool,
 }
 
 pub(super) struct FinishingUpload {

@@ -29,13 +29,24 @@ const LINE_ALLOWLIST: &[(&str, usize)] = &[
     // 保留一条旧提示词的迁移 redirect 与目录尺寸实测输出。
     // +1：#108 StoredConnection 新增 disable_auto_input 字段，MCP 构造字面量补 false。
     // +1：只读连接 Quick Sudo 的 allow_read_only_sudo 字段（MCP 构造字面量补 false）。
-    ("mcp.rs", 9135),
+    // +74：#374 终端/文件名编码家族——MCP 裸包车道 helper 增 encoding 参数、
+    // 门判定改 is_wire()、upload/download 门注释扩展。
+    ("mcp.rs", 9209),
     // +363：只读连接 Quick Sudo 逐条确认——审批态机/拒绝抑制/事件/单测。
     // +23：W02 取消收尾升级——已启动 exec 的 abort 与预启动取消臂统一先逐级
     // SSH signal（HUP→TERM→KILL）再关闭（预启动臂兜「exec 请求已发出未回执」
     // 的启动竞态；PTY 会话 sshd 关闭时已对进程组发信号，保持 EOF+CLOSE）。
     // -1：channel ledger 接线把4处通道打开收口为 open_session_guarded 同线调用。
-    ("exec.rs", 5230),
+    // -91：SFTP 切 sudo 卡死修复——sudo 启动标记/命令行/输出流下沉
+    // exec/sudo_start.rs，认证阶段看门狗/对话框状态/OTP 推迟下沉
+    // exec/sudo_auth_phase.rs；exec.rs 只留 run_to_completion 接线与提示应答循环。
+    // -75：会话级持久特权 shell（exec/sudo_shell.rs）——sudo exec 的开启/启动
+    // （start_sudo_exec）一并下沉 exec/sudo_start.rs，一次性 exec 与持久 shell
+    // 共用同一套认证编排。新文件各 <600 行，按通用预算登记；条目随之收紧。
+    // +4：持久 shell 的 key 公布行常与启动标记同块到达——run_to_completion 的
+    // 标记早退把同块里标记之后的字节交还调用方（exec/sudo_shell.rs 读 key，
+    // key 不再经进程参数传递）。
+    ("exec.rs", 5068),
     // 纯搬移的结果，总量未增、只是换了位置：
     //   B1：内联测试 → ssh/tests.rs（4,470）
     //   B2a：SFTP/monitor 助手 → ssh/{sftp_session,sftp_ops,sftp_helpers,monitor}.rs
@@ -52,7 +63,7 @@ const LINE_ALLOWLIST: &[(&str, usize)] = &[
     // 解析用例放在 ssh/hook_gate.rs，不再撑大本文件。
     // +51：allow_read_only_sudo 字段/解析/清单对账/默认关闭用例。
     // +13：#363 serial_baud_custom 字段清单对账 + serial 免 TCP host/port 强校验。
-    ("model.rs", 3639),
+    ("model.rs", 3647),
     // V2 监控面板：sftp/relay/* 与 ssh/multi-exec 的路由/参数校验/命令门
     // 已尽量下沉到 ssh/host_transfer.rs 与 multi_exec.rs，主分派表仅增两条臂。
     // +1：ssh/multi-exec 路由传入 emitter（逐目标进度事件）。
@@ -66,7 +77,8 @@ const LINE_ALLOWLIST: &[(&str, usize)] = &[
     //     backend/src/delete_plan.rs、backend/src/sudo_remove_many.rs、
     //     backend/src/ssh/sftp_delete_many.rs）。
     // +2：mcp_manifest_tests 模块接线（manifest mcp 贡献契约测试，cfg(test)）。
-    ("main.rs", 3533),
+    // +7：#374 ssh/terminal/encodeText 分派臂 + sftp/read 车道注释扩展。
+    ("main.rs", 3540),
     ("local_terminal.rs", 2826),
     // +16：W02 任务脚本取消/超时——非 PTY 已启动脚本先逐级 SSH signal 再
     // 关闭（exec_cancel::signal_and_close），PTY 保持 EOF+CLOSE。
@@ -74,9 +86,12 @@ const LINE_ALLOWLIST: &[(&str, usize)] = &[
     ("task_provider.rs", 2724),
     ("triggers.rs", 2229),
     ("serial_xmodem.rs", 2172),
-    ("sftp_ext.rs", 1890),
+    // +5：#374 车道门 is_wire() 泛化 + encode_display/write_path_bytes
+    // 编码参数线程（unique_name_raw_path/raw_push_upload_file 签名）。
+    ("sftp_ext.rs", 1895),
     ("telnet_session.rs", 1839),
-    ("preferences.rs", 1651),
+    // +21：#374 sftp_name_encoding 白名单扩 gbk/gb18030 的用例分支。
+    ("preferences.rs", 1672),
     ("sftp_raw.rs", 1635),
     ("serial_session.rs", 1574),
     // +8：W02 monitor 停流/watchdog 重开——先逐级 SSH signal 再关闭远端
@@ -95,8 +110,16 @@ const LINE_ALLOWLIST: &[(&str, usize)] = &[
     // +94：终端读循环接入只读 sudo 审批（请求入队/决策消费/失效清理）。
     // +57：#352 终端输出前置合帧（64KiB/8ms）——读循环按批发布，压宿主桥事件率。
     // +13：channel ledger 接线（PTY 通道守卫/传输租约 ledger key/SFTP 守卫槽）。
-    ("ssh/open_session.rs", 1119),
-    ("otp_store.rs", 1029),
+    // +7：#373 读循环收尾接线 stop_session_forwards——自发断开时随会话
+    //     teardown 会话绑定的端口映射（监听口释放/状态落 stopped）。
+    // +1：SFTP 切 sudo 卡死修复——会话级权限车道缓存 SessionEntry.sudo_lane
+    //     （构造字面量补 None；探测逻辑在 ssh/sudo_lane.rs）。
+    // +1：会话级持久特权 shell 槽位 SessionEntry.sudo_shell（构造字面量补 None；
+    //     路由在 ssh/sudo_shell_lane.rs、实现在 exec/sudo_shell.rs）。
+    ("ssh/open_session.rs", 1128),
+    // +2：窗口防重放测试改用每次运行唯一的 entry id（吸收 dbx-plugin-remotex
+    //     c7fa9b4；治共享 WINDOW_CODES 缓存按真实墙钟清理导致的并发 flake）。
+    ("otp_store.rs", 1031),
     ("rdp/session.rs", 1024),
     ("x11.rs", 1024),
     ("sudo_profiles.rs", 968),
@@ -119,7 +142,8 @@ const LINE_ALLOWLIST: &[(&str, usize)] = &[
     ("lzpack.rs", 674),
     // -13：提交序列改由 commit_remote_file_probed 承担（投机 aside ∥ 最终
     // rename 单往返），本文件只做编排。
-    ("ssh/upload_finish.rs", 648),
+    // +1：#374 裸包上传 raw_push_upload_file 调用补 encoding 参数。
+    ("ssh/upload_finish.rs", 649),
     ("local_downloads.rs", 614),
 ];
 

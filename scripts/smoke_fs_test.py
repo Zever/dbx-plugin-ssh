@@ -751,6 +751,58 @@ def main() -> None:
                     raise
             print(f"    removed {sudo_dir}")
 
+        def privileged_shell_pids() -> list[str]:
+            """PIDs of the privileged shell loops on the host, seen through a
+            plain exec: `ps` shows every user's argv unless /proc is hidepid."""
+            result = req("ssh/exec", {
+                "sessionId": session_id,
+                "command": "ps -eo pid,args | grep -E '^[ ]*[0-9]+ [^ ]*sh -c stty -echo -icanon' "
+                           "| grep -v grep | sed -E 's/^ *//; s/ .*//'",
+            }, timeout=30)
+            return (result.get("output") or "").split()
+
+        def case_sudo_shell_reuse():
+            # 插件自己的 sudo 车道（SFTP 文件族）跑在会话级持久特权 shell 里：
+            # 一次认证，之后每条命令都在同一个 shell 进程内执行。新开一个会话，
+            # 对比它的 shell 循环进程 PID：四条 sudo 调用前后 PID 不变（复用，不是
+            # 每条再认证起一个新 sudo），会话关闭后进程即回收。
+            before = privileged_shell_pids()
+            opened = req("ssh/session/open", {
+                "connectionId": connection_id, "workbenchId": "smoke-fs-sudo-shell",
+                "cols": 80, "rows": 24,
+            })
+            shell_session = opened.get("sessionId") or "smoke-fs-sudo-shell"
+            spawned: list[str] = []
+            try:
+                if req("sudo/exists", {"sessionId": shell_session, "path": home}).get("exists") is not True:
+                    raise AssertionError("sudo/exists through the privileged shell did not answer")
+                after_first = privileged_shell_pids()
+                spawned = [pid for pid in after_first if pid not in before]
+                if len(spawned) != 1:
+                    if not spawned and not after_first:
+                        raise SkipSignal("persistent privileged shell is not visible to ps (hidepid or no procps)")
+                    raise AssertionError(
+                        f"expected exactly one new privileged shell, saw {len(spawned)}: {before} -> {after_first}")
+                for method, params in (("sudo/stat", {"path": home}),
+                                       ("sudo/listDir", {"path": home}),
+                                       ("sudo/exists", {"path": f"{home}/no-such-path-xyz"})):
+                    req(method, {"sessionId": shell_session, **params})
+                if privileged_shell_pids() != after_first:
+                    raise AssertionError("sudo calls did not reuse the session's privileged shell: "
+                                         f"{after_first} -> {privileged_shell_pids()}")
+                print(f"    one privileged shell (pid {spawned[0]}) served 4 sudo calls")
+            finally:
+                try:
+                    req("ssh/session/close", {"sessionId": shell_session})
+                except SidecarError:
+                    pass
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and spawned and spawned[0] in privileged_shell_pids():
+                time.sleep(0.25)
+            if spawned and spawned[0] in privileged_shell_pids():
+                raise AssertionError(f"privileged shell {spawned[0]} outlived its session")
+            print("    session close reclaimed it")
+
         # -- sftp/deleteMany / sudo/removeMany 批删组（W03）---------------------
         # 契约以 PROTOCOL 为准：默认（UTF-8）快车道 `rm -f/-rf` 把已不存在的
         # 路径静默并入 deleted（「已不存在视为已删，不误报失败」），缺失项报
@@ -1814,6 +1866,8 @@ def main() -> None:
                    needs="sudo/chmod 0700 + verify mode")
         report.run("sudo/removeAll .sudo-test", "sudo/removeAll", case_sudo_remove_all,
                    needs="sudo/mkdir .sudo-test")
+        report.run("sudo family reuses one privileged shell", "ssh/exec", case_sudo_shell_reuse,
+                   needs="sudo/exists true/false")
 
         print("\n--- sftp/deleteMany batch group ---")
         report.run("sftp/deleteMany basic batch", "sftp/deleteMany",
@@ -2896,6 +2950,87 @@ def main() -> None:
                     except SidecarError:
                         pass
 
+        # #374 GBK/GB18030 编码族：encodeText 纯转换 + 真容器裸包车道往返。
+        # 文件名一律以 \uXXXX / %XX 转义书写；GBK「生产」= 0xC9FA 0xB2FA。
+        enc_gbk_dir = f"{home}/.dbx-enc-gbk-smoke"
+        enc_gbk_name_display = "\u751f\u4ea7.txt"
+        enc_gbk_name_wire = "%C9%FA%B2%FA.txt"
+        enc_gbk_payload = b"gbk smoke payload\n"
+
+        def case_encode_text_rpc():
+            # ssh/terminal/encodeText：utf-8 恒等、GBK 双字节、GB18030 四字节、
+            # 白名单外拒绝、超限拒绝。纯转换，无会话副作用。
+            def encoded(encoding, text):
+                return base64.b64decode(req("ssh/terminal/encodeText",
+                                            {"encoding": encoding, "text": text})["base64"])
+            if encoded("utf-8", "\u751f\u4ea7") != "\u751f\u4ea7".encode():
+                raise AssertionError("utf-8 encodeText not identity")
+            if encoded("gbk", "\u751f\u4ea7") != b"\xc9\xfa\xb2\xfa":
+                raise AssertionError("gbk encodeText mismatch")
+            if encoded("gb18030", "\u751f") != b"\xc9\xfa":
+                raise AssertionError("gb18030 encodeText mismatch")
+            if encoded("gbk", "ls\r") != b"ls\r":
+                raise AssertionError("gbk ASCII passthrough broken")
+            for bad in ("latin-1", "big5"):
+                try:
+                    req("ssh/terminal/encodeText", {"encoding": bad, "text": "x"})
+                except SidecarError as error:
+                    if "utf-8, gbk or gb18030" not in str(error):
+                        raise AssertionError(f"unexpected encodeText error: {error}")
+                else:
+                    raise AssertionError(f"encoding {bad!r} accepted")
+            try:
+                req("ssh/terminal/encodeText", {"encoding": "gbk", "text": "x" * (256 * 1024 + 1)})
+            except SidecarError as error:
+                if "256 KiB" not in str(error):
+                    raise AssertionError(f"unexpected oversize error: {error}")
+            else:
+                raise AssertionError("oversize encodeText accepted")
+            print("    utf-8 identity / gbk C9FAB2FA / gb18030 / whitelist + cap enforced")
+
+        def case_gbk_pref_set():
+            # #374 全局偏好：gbk / gb18030 写入读回；白名单外 big5 拒绝。
+            for value in ("gbk", "gb18030"):
+                req("local/preferences/set", {"sftp_name_encoding": value})
+                got = prefs_get("sftp_name_encoding")
+                if got != value:
+                    raise AssertionError(f"sftp_name_encoding={got!r}, want {value!r}")
+            try:
+                req("local/preferences/set", {"sftp_name_encoding": "big5"})
+            except SidecarError as error:
+                if "gb18030" not in str(error):
+                    raise AssertionError(f"unexpected encoding error: {error}")
+            else:
+                raise AssertionError("big5 preference accepted")
+            req("local/preferences/set", {"sftp_name_encoding": "gbk"})
+
+        def case_gbk_create_and_list():
+            # 真容器链路：GBK 模式 touch（wire 目录前缀 + 末段显示文本）落
+            # GBK 字节名，列表按 GBK 解码回显示名 + %XX wire uri。
+            req("sftp/createDirectory", {"sessionId": session_id, "path": enc_gbk_dir})
+            req("sftp/touch", {"sessionId": session_id, "path": f"{enc_gbk_dir}/{enc_gbk_name_display}"})
+            listing = req("sftp/list", {"sessionId": session_id, "path": enc_gbk_dir})
+            entry = next((e for e in listing.get("entries", []) if e.get("name") == enc_gbk_name_display), None)
+            if entry is None:
+                raise AssertionError(f"{enc_gbk_name_display!r} missing from gbk listing: "
+                                     f"{[e.get('name') for e in listing.get('entries', [])]}")
+            if "%C9%FA%B2%FA" not in str(entry.get("uri", "")):
+                raise AssertionError(f"uri missing GBK wire escape: {entry.get('uri')!r}")
+            if entry.get("lossy"):
+                raise AssertionError(f"gbk decode must be faithful (lossy=true): {entry!r}")
+            print(f"    listed {entry.get('name')!r} uri={entry.get('uri')!r}")
+
+        def case_gbk_write_read():
+            # wire 路径写读往返 + exists 双形态（整条 wire / 目录 wire + 显示末段）。
+            req("sftp/write", {"sessionId": session_id, "remotePath": f"{enc_gbk_dir}/{enc_gbk_name_wire}",
+                               "dataBase64": base64.b64encode(enc_gbk_payload).decode()})
+            got = req("sftp/read", {"sessionId": session_id, "path": f"{enc_gbk_dir}/{enc_gbk_name_wire}"})
+            if base64.b64decode(got.get("dataBase64") or got.get("data", "")) != enc_gbk_payload:
+                raise AssertionError("gbk wire read payload mismatch")
+            if not req("sftp/exists", {"sessionId": session_id, "path": f"{enc_gbk_dir}/{enc_gbk_name_wire}", "form": "wire"})["exists"]:
+                raise AssertionError("gbk wire exists=false")
+            print("    wire write/read + exists round-trip OK")
+
         def case_encoding_override_active():
             # M16 连接级覆盖：全局 auto + {connectionId: latin-1} 时本连接列表
             # 仍走原始字节路径（显示名忠实、无 lossy 标记）。
@@ -3331,6 +3466,14 @@ def main() -> None:
                    needs="latin-1 symlink create/read/update round-trip")
         report.run("per-connection override falls back to global auto", "local/preferences/set",
                    case_encoding_override_fallback, needs="per-connection encoding override applies")
+        report.run("#374 encodeText pure conversion", "ssh/terminal/encodeText",
+                   case_encode_text_rpc)
+        report.run("#374 gbk/gb18030 preference whitelist", "local/preferences/set",
+                   case_gbk_pref_set, needs="#374 encodeText pure conversion")
+        report.run("#374 gbk container create + list decode", "sftp/touch",
+                   case_gbk_create_and_list, needs="#374 gbk/gb18030 preference whitelist")
+        report.run("#374 gbk wire write/read round-trip", "sftp/write",
+                   case_gbk_write_read, needs="#374 gbk container create + list decode")
         report.run("MCP tool-face sftp round-trip (autonomous)", "mcp/call",
                    case_mcp_sftp_toolface)
 
@@ -3376,6 +3519,12 @@ def main() -> None:
             client.request("local/preferences/set", {"sftp_name_encoding": "latin-1"})
             client.request("sftp/delete", {"sessionId": session_id, "path": enc_dir, "recursive": True})
             print(f"    deleted {enc_dir}")
+        except SidecarError:
+            pass  # already cleaned by its case / never created
+        try:
+            client.request("sftp/delete", {"sessionId": session_id, "path": enc_gbk_dir,
+                                           "recursive": True})
+            print(f"    deleted {enc_gbk_dir}")
         except SidecarError:
             pass  # already cleaned by its case / never created
         try:

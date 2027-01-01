@@ -114,6 +114,8 @@ mod sftp_ops;
 mod sftp_session;
 mod ssh_client;
 mod state;
+mod sudo_lane;
+mod sudo_shell_lane;
 mod sudo_support;
 mod terminal;
 mod terminal_batch;
@@ -304,6 +306,8 @@ mod connect_perf_tests;
 mod download_compress_tests;
 #[cfg(test)]
 mod exec_cancel_tests;
+#[cfg(test)]
+mod forward_teardown_tests;
 #[cfg(test)]
 mod shell_probe_tests;
 #[cfg(test)]

@@ -240,6 +240,8 @@ impl SshRuntime {
             phase_clock: phase_clock.clone(),
             transport_lease,
             orchestration: orchestration.clone(),
+            sudo_lane: Mutex::new(None),
+            sudo_shell: Arc::new(AsyncMutex::new(None)),
             auto_sudo: Arc::new(Mutex::new(None)),
             auto_sudo_approval: Arc::new(Mutex::new(None)),
             triggers: Arc::new(Mutex::new(None)),
@@ -1040,6 +1042,13 @@ impl SshRuntime {
                 "ssh/session/state",
                 session_disconnected_event(&task_id, &entry.connection_id, disconnect_reason),
             );
+            // #373：自发断开（网络掉线、远端 shell 退出）不走 close_session，
+            // 会话绑定的端口映射必须随会话一起 teardown——否则监听口僵留、
+            // 状态永远停在「运行中」，每次连接都在死句柄上 open 失败（SendError
+            // / open-failed），还挡住重连后的自动重建（端点冲突 + autoStart 命中
+            // 活跃行）。趁会话仍在注册表清，-R 的服务端监听取消可搭尚未关闭的
+            // handle；与 close_session 的收尾同序，幂等（行已删即空转）。
+            runtime_for_cleanup.stop_session_forwards(&task_id).await;
             let removed = sessions.write().await.remove(&task_id);
             if let Some(removed) = removed {
                 removed.transport_lease.release().await;

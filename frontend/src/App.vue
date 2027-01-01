@@ -52,6 +52,7 @@ import {
   History,
   Home,
   Info,
+  Languages,
   Link2,
   ListChecks,
   Loader2,
@@ -66,6 +67,7 @@ import {
   PanelRightClose,
   Pencil,
   PlugZap,
+  Radio,
   RefreshCw,
   Save,
   Scissors,
@@ -107,6 +109,7 @@ import { loadTunnelProfiles, type TunnelProfile } from "./lib/tunnelProfiles";
 import { rememberDownloadToDir, sanitizeDownloadToMemory } from "./lib/downloadToMemory";
 import {
   createTerminalCopyCache,
+  resolveTerminalKeyAction,
   resolveTerminalPasteText,
   sanitizeSearchOptions,
   isApplePlatform,
@@ -183,7 +186,7 @@ import {
   sanitizeTransferCompressThresholdMib,
   type SftpCompressMode,
 } from "./lib/preferencesMirror";
-import { COMMAND_HISTORY_LIMIT, persistableCommandHistoryBuckets, pushCommandHistory, sanitizeCommandHistoryBuckets, sanitizeCommandHistoryLimit, trimCommandHistoryBuckets } from "./lib/commandHistory";
+import { COMMAND_HISTORY_LIMIT, isPersistableCommand, persistableCommandHistoryBuckets, pruneHistoryCountsBuckets, pushCommandHistory, recordHistoryCount, sanitizeCommandHistoryBuckets, sanitizeCommandHistoryLimit, sanitizeHistoryCountsBuckets, trimCommandHistoryBuckets, trimHistoryCountsBuckets } from "./lib/commandHistory";
 import { prepareRemoteShellHistoryMerge, remoteShellHistoryFetchCommand } from "./lib/remoteShellHistory";
 import { EnterLineTracker, acceptCommandWithContinuation, canCaptureEnterLine, extractEchoedCommand, isLineReplacingControlChar, isLineReplacingEscape, resolveEnterCommand } from "./lib/terminalEnterCapture";
 import { applyLineEditControlChar } from "./lib/terminalLineModel";
@@ -215,6 +218,7 @@ import { prepareAiOutputSnapshot, stripAnsiEscapes } from "./lib/outputRedaction
 // pass-through（菜单关、Tab 交 shell），不造假候选。
 import type { CompletionItem } from "./lib/completion/core/types";
 import { sanitizeNameEncoding, type SftpNameEncoding } from "./lib/sftpName";
+import { TERMINAL_ENCODINGS, TerminalStreamDecoder, sanitizeTerminalEncoding, type TerminalEncoding } from "./lib/terminalEncoding";
 import { batchUploadPercent, clampTransferConcurrency, clampTransferDownloadLimit, clampTransferMaxActive, runTransfers, sanitizeTransferDuplicatePolicy, type TransferDuplicatePolicy, type TransferTask,
 } from "./lib/transferQueue";
 import { filterQuickCommands, groupQuickCommands, quickCommandGroupCount, type QuickCommandGroupView, QUICK_COMMANDS_LIMIT } from "./lib/quickCommands";
@@ -227,7 +231,7 @@ import { batchTargetLabel } from "./lib/batchSend";
 import { formatLatency, formatAuthMethodLabel, normalizeConnectionPort, normalizeConnectionText, type KnownAuthMethod } from "./lib/connectionInfo";
 import { DEFAULT_SERIAL_BAUD, parseStoredSerialConfig, resolveSerialBaudRate, type StoredSerialConfig } from "./lib/serialBaud";
 import { readPluginMode, readPluginShell, readSplitConnections, resolveWorkbenchId, stripSplitConnections } from "./lib/pluginContext";
-import { createWorkbenchTitleSync, readListedConnectionName } from "./lib/workbenchTitle";
+import { createWorkbenchTitleSync, readListedConnectionName, resolveWorkbenchTitle } from "./lib/workbenchTitle";
 import { clampFontSize } from "./lib/terminalZoom";
 import { loadLastConnectParams } from "./lib/connectLastParams";
 import { pluginStore } from "./lib/pluginStore";
@@ -238,7 +242,7 @@ import { batchProgressPercent, type BatchProgressState } from "./lib/sftpBatchPr
 import { describeWorkbenchSessionStatus, type WorkbenchSessionStatus } from "./lib/sessionStatus";
 import { normalizeTerminalInputBytes, shellKindFromProgramName } from "./lib/terminalInput";
 import { type TerminalSyncOutput } from "./lib/terminalModeQueries";
-import { installMacWebkitInputFallback } from "./lib/terminalWebkitInput";
+import { installMacWebkitInputFallback, isLockKeyEvent } from "./lib/terminalWebkitInput";
 import { formatBytes, formatRate } from "./lib/format";
 import { formatHistoryDuration, formatHistoryStartedAt } from "./lib/transferHistory";
 import { resolveAppearance } from "./lib/appearance";
@@ -315,7 +319,7 @@ import { useSftpSidebar } from "./composables/useSftpSidebar";
 import { useBatchSend } from "./composables/useBatchSend";
 import { useBatchUpload } from "./composables/useBatchUpload";
 // #327 遗留：分屏组列数选项 + 批量条「窗格目标」集合运算（纯函数收口在 lib/splitGroup）。
-import { SPLIT_GROUP_COLUMN_CHOICES, applyPaneSelection, splitPaneTargetIds } from "./lib/splitGroup";
+import { SPLIT_GROUP_COLUMN_CHOICES, applyPaneSelection, splitPaneScrollback, splitPaneTargetIds } from "./lib/splitGroup";
 import { useSftpRelay } from "./composables/useSftpRelay";
 import { useMetricsPanel, type ServerMetrics } from "./composables/useMetricsPanel";
 import { useTrzsz } from "./composables/useTrzsz";
@@ -356,6 +360,7 @@ import { createCrossSurfaceStorageReader, subscribeStorageEvents } from "./lib/a
 import { attachWebglRenderer, loadWebglEnabled, persistWebglEnabled, syncWebglRenderer, type WebglRecoveryOptions, type WebglRendererLike } from "./lib/terminalWebgl";
 import { activeProfileId, loadTerminalAppearance, persistTerminalAppearance, terminalOptionPatch, type TerminalAppearanceState } from "./lib/terminalAppearance";
 import { LineTrustTracker, readTerminalEchoBeforeCursor, readTerminalPromptSlice, terminalWordEditingInput } from "./lib/terminalWordEditing";
+import { advanceSplitSuggestionLine } from "./lib/splitSuggestionLine";
 import { BUILTIN_TERMINAL_SCHEMES, schemeTone } from "./lib/terminalScheme";
 import {
   loadTerminalBehavior,
@@ -412,8 +417,11 @@ import {
 import TerminalGutter from "./components/TerminalGutter.vue";
 import SplitTerminalPane from "./components/SplitTerminalPane.vue";
 import SplitLayoutPicker from "./components/SplitLayoutPicker.vue";
+import SplitTemplateMenu from "./components/SplitTemplateMenu.vue";
+import SplitQuickMenu from "./components/SplitQuickMenu.vue";
 import { planSplitLayout, tileGeometry } from "./lib/splitLayout";
 import { SPLIT_GROUP_MAX, SPLIT_PANE_MAX, useSplitPanes } from "./composables/useSplitPanes";
+import { useSplitShortcuts } from "./composables/useSplitShortcuts";
 import CommandSuggestions from "./components/CommandSuggestions.vue";
 import CompletionMenu from "./components/CompletionMenu.vue";
 import ConnectingCard from "./components/ConnectingCard.vue";
@@ -597,6 +605,9 @@ interface ConnectionSummary {
   serialParity?: "none" | "even" | "odd";
   serialStopBits?: "1" | "2";
   serialBackspace?: "del" | "ctrl_h";
+  /** #374 终端字符编码（manifest terminal_encoding，external_config 键面）：
+   *  工作台渲染/输入转换的缺省编码；会话内右键可临时切换（不回写表单）。 */
+  terminalEncoding?: TerminalEncoding;
   /** RDP 连接配置（M32-B，manifest rdp_* 字段）。 */
   rdpDomain?: string;
   rdpWidth?: number;
@@ -646,6 +657,9 @@ const COMMAND_HISTORY_KEY = "ssh-command-history";
 // 多处消费零波及；时间只有面板用。
 const COMMAND_HISTORY_TIMES_KEY = "ssh-command-history-times";
 const COMMAND_HISTORY_META_KEY = "ssh-command-history-meta";
+// 命令使用频次分桶（吸收 dbx-plugin-remotex 0.1.9，对标 motty Entry.Count）：
+// 面板 ×N 徽标与建议频次排序共用；只记可持久化命令（敏感命令不计次）。
+const COMMAND_HISTORY_COUNTS_KEY = "ssh-command-history-counts";
 // 终端字号/字体族键移入 lib/terminalFont.ts（issue #31 字体单独设置）统一管理。
 // 跨重启的布局/视图全局偏好（issue #178）：单键 JSON，记录最近一次的
 // paneOrder / splitRatio / SFTP 面板开合 / 列显隐与列宽 / 显示隐藏文件 / 排序。
@@ -973,6 +987,7 @@ const historyScope = computed(
 const EMPTY_HISTORY_RING: string[] = [];
 const EMPTY_HISTORY_TIMES: Record<string, number> = {};
 const EMPTY_HISTORY_META: Record<string, import("./lib/historyPanel").HistoryMetaRow> = {};
+const EMPTY_HISTORY_COUNTS: Record<string, number> = {};
 // 历史显示条数（issue #192）：命令环上限，设置弹窗可配（10..1000，默认 100）。
 // 权威态在此（采集口 pushCommandHistory / 水合 sanitize / shell 历史合并
 // mergeShellHistory 三处穿参）；SettingsDialog 数字行自治读写 pluginStore
@@ -992,13 +1007,17 @@ function applyCommandHistoryLimit(next: number) {
   // 收紧立即生效：各桶裁到新上限（最新在前，裁最旧），times/meta 以命令环
   // 为准的修剪在随后 persist 中自然跟进。
   historyBuckets.value = trimCommandHistoryBuckets(historyBuckets.value, limit);
+  // 次数分桶随命令环裁剪：环里已不存在的命令次数一并淘汰（fork 0.1.9 口径）。
+  historyCountsBuckets.value = trimHistoryCountsBuckets(historyCountsBuckets.value, historyBuckets.value);
   persistCommandHistory();
   persistCommandHistoryTimes();
   persistCommandHistoryMeta();
+  persistCommandHistoryCounts();
 }
 const historyBuckets = ref<Record<string, string[]>>(loadCommandHistoryBuckets());
 const historyTimeBuckets = ref<Record<string, Record<string, number>>>(loadCommandHistoryTimesBuckets());
 const historyMetaBuckets = ref<Record<string, Record<string, import("./lib/historyPanel").HistoryMetaRow>>>(loadCommandHistoryMetaBuckets());
+const historyCountsBuckets = ref<Record<string, Record<string, number>>>(loadCommandHistoryCountsBuckets());
 // 当前作用域的活跃视图（可写 computed）：采集/清空/回填照旧写这三个名字，
 // 落点即当前连接的桶；缺桶时返回稳定空对象，避免消费方被新引用反复触发。
 const commandHistory = computed<string[]>({
@@ -1020,6 +1039,13 @@ const commandHistoryMeta = computed<Record<string, import("./lib/historyPanel").
   get: () => historyMetaBuckets.value[historyScope.value] ?? EMPTY_HISTORY_META,
   set: (next) => {
     historyMetaBuckets.value = { ...historyMetaBuckets.value, [historyScope.value]: next };
+  },
+});
+// 命令 → 累计执行次数（频次排序与面板 ×N 徽标的数据面），与命令环同采集口推进。
+const commandHistoryCounts = computed<Record<string, number>>({
+  get: () => historyCountsBuckets.value[historyScope.value] ?? EMPTY_HISTORY_COUNTS,
+  set: (next) => {
+    historyCountsBuckets.value = { ...historyCountsBuckets.value, [historyScope.value]: next };
   },
 });
 // 快速命令：用户自定义片段（≤200 条），全局存储在插件数据目录（sidecar），
@@ -1103,30 +1129,29 @@ const {
   resetSuggestionsForSession,
   ignoreSuggestion,
 } = useCommandSuggestions({
-  terminal: () => terminal,
-  getTerminalHost: () => terminalHost.value,
-  sendTerminalBytes,
-  getPendingTerminalInput: () => pendingTerminalInput,
-  isInputLineTrusted: () => !lineTrustTracker.untrusted,
+  terminal: () => splitSuggestionTerminal(),
+  getTerminalHost: () => splitSuggestionHost(),
+  sendTerminalBytes: (data) => sendSuggestionTerminalBytes(data),
+  getPendingTerminalInput: () => (splitSuggestionPaneId() ? splitSuggestionState()?.line ?? "" : pendingTerminalInput),
+  isInputLineTrusted: () => (splitSuggestionPaneId() ? !splitSuggestionState()?.tracker.untrusted : !lineTrustTracker.untrusted),
   getLocale: () => locale.value,
-  setPendingTerminalInput: (value) => {
-    pendingTerminalInput = value;
-    lineTrustTracker.reset(true);
-    // 同 trackPendingInput：整行替换（回填/接受）也改变行空态。
-    promptHintsLineEmpty.value = value === "";
-    flagHintLine.value = value;
-  },
+  setPendingTerminalInput: (value) => setSuggestionPendingInput(value),
   commandRunning,
-  isTerminalTransferBusy: () => terminalTransferBusy.value,
-  terminalCwd, commandHistory, quickCommands,
+  isCommandRunning: () => (splitSuggestionPaneId() ? false : commandRunning.value),
+  isTerminalTransferBusy: () => (splitSuggestionPaneId() ? false : terminalTransferBusy.value),
+  terminalCwd, commandHistory, quickCommands, commandHistoryCounts,
   suggestionsEnabledState, suggestionMinCharsState, suggestionMaxCharsState,
   session,
-  getSessionId: () => session.value?.sessionId ?? localSession.value?.sessionId ?? serialSession.value?.sessionId ?? "",
-  getLocalSessionId: () => localSession.value?.sessionId,
+  getSessionId: () =>
+    splitSuggestionPaneId()
+      ? splitSuggestionPane()?.sessionId ?? ""
+      : session.value?.sessionId ?? localSession.value?.sessionId ?? serialSession.value?.sessionId ?? "",
+  getSshSessionId: () => (splitSuggestionPaneId() ? undefined : session.value?.sessionId),
+  getLocalSessionId: () => (splitSuggestionPaneId() ? undefined : localSession.value?.sessionId),
   // issue #317：本地 Windows shell（PSReadLine/cmd 不认 Ctrl+U 清行）的
-  // 行清字节能力兜底；SSH 会话恒 null（readline Ctrl+U 语义不变）。
+  // 行清字节能力兜底；SSH 会话（含分屏窗格）恒 null（readline Ctrl+U 语义不变）。
   getLocalShellEraseKind: () =>
-    isLocalMode.value ? shellKindFromProgramName(localSession.value?.shell) : null,
+    splitSuggestionPaneId() ? null : isLocalMode.value ? shellKindFromProgramName(localSession.value?.shell) : null,
   persistCommandHistory,
   isHistoryPanelOpen: () => historyPanelOpen.value,
   updateHistoryPanelFilter,
@@ -1134,10 +1159,11 @@ const {
   syncHistoryPanelAnchor: () => { historyPanelAnchor.value = readTerminalSuggestionAnchor(); },
   // 数据分工（#138 批 2）：ghost 开启时前缀延伸命中让位行内 ghost，模糊
   // 浮层不弹。ghostEnabled 在下方 useGhostSuggest 才创建，惰性求值闭包
-  // 仅在 onData 期调用，无初始化顺序问题。
-  inlineGhostActive: () => ghostEnabled.value,
+  // 仅在 onData 期调用，无初始化顺序问题；分屏窗格不做行内 ghost，关闭
+  // 让位后历史建议/结构化补全照常显示。
+  inlineGhostActive: () => (splitSuggestionPaneId() ? false : ghostEnabled.value),
   // 终端交互提示待答（issue #150 及其反馈扩展）：询问输入/选择处不开建议/补全。
-  isInteractivePromptPending: () => interactivePromptGatePending(),
+  isInteractivePromptPending: () => interactivePromptGatePending(splitSuggestionTerminal()),
 });
 
 // —— 快速命令数据面（M32-A3）：RPC 全部留在 App，编辑器/导入视图在
@@ -1605,6 +1631,8 @@ const localShellEnvClean = computed(() =>
 // 会话下拉（新建/复制/命令会话/本地终端/Shell 选项）单入口状态；shell 视图
 // 为同弹层内的视图切换（非独立 popover，Esc/外点由 reka 随弹层整体收口）。
 const sessionMenuOpen = ref(false);
+const sessionTitleDialogOpen = ref(false);
+const sessionTitleDraft = ref("");
 const sessionMenuShellOpen = ref(false);
 // 「选择 Shell 打开」子视图：同弹层视图切换（dock「+」同款列表），语义是
 // 一次性 override 打开，与设置子视图（radio = 默认偏好）刻意分开。
@@ -1793,13 +1821,15 @@ const serialInputQueue = createTerminalInputQueue({
 });
 
 const locale = ref("zh-CN");
+const sessionTitleOverride = ref("");
 const t = (key: string, values: Record<string, string | number> = {}) => workbenchMessage(locale.value, key, values);
 let syncWorkbenchTitle: ReturnType<typeof createWorkbenchTitleSync> | undefined;
-watch([locale, () => (hostContext.value.connection as { name?: string } | undefined)?.name], ([value, name]) => {
-  document.title = name || workbenchMessage(value, "pluginName");
-  if (name && window.dbxPlugin) {
+watch([locale, () => (hostContext.value.connection as { name?: string } | undefined)?.name, sessionTitleOverride], ([value, name, custom]) => {
+  const resolved = resolveWorkbenchTitle(custom, name, workbenchMessage(value, "pluginName"));
+  document.title = resolved.title;
+  if (resolved.shouldSync && window.dbxPlugin) {
     syncWorkbenchTitle ??= createWorkbenchTitleSync(window.dbxPlugin);
-    void syncWorkbenchTitle(name);
+    void syncWorkbenchTitle(resolved.title);
   }
 }, { immediate: true });
 // html lang 同步跟随 locale：屏幕阅读器/拼写检查按它选语言，滞留 zh-CN 会让
@@ -1856,12 +1886,30 @@ const splitPane = useSplitPanes({
   mainSessionId: () => session.value?.sessionId,
   connected: () => connected.value,
   isSshMode: () => !localUiMode.value && !isTelnetMode.value && !isVncMode.value && !isRdpMode.value && !isSerialMode.value && !localSession.value,
-  createPaneTerminal: () => createSplitPaneTerminal(),
+  createPaneTerminal: (paneId) => createSplitPaneTerminal(paneId),
+  // macOS WebKit IME fallback（fork 0.1.9 移植）：分屏窗格此前完全没装，
+  // CJK 提交双打/丢失风险与主终端修复前一致。onData 走分屏统一入口；右键
+  // 菜单打开时暂停直写（与主终端 P2-8 同语义）。释放随窗格卸载走。
+  attachPaneInputFallback: (paneId, paneTerminal) => installMacWebkitInputFallback({
+    terminal: paneTerminal,
+    onData: (data) => {
+      if (terminalMenuOpen.value || !data) return;
+      handleSplitTerminalInputData(paneId, data);
+    },
+  }),
   spawnDimensions: () => fitTerminalDimensions(),
   enqueueInput: (sessionId, data) => terminalInputQueue.enqueue(sessionId, data),
+  encodePaneText: (id, text) => encodeSplitPaneText(id, text),
   invoke: <T,>(method: string, params?: unknown, options?: { timeoutMs?: number }) => window.dbxPlugin.invoke<T>(method, params, options),
   noWrapPrefs: () => ({ enabled: terminalBehavior.value.noWrap, columns: terminalBehavior.value.noWrapColumns }),
   reopenConnection: (id) => reopenHostConnection(window.dbxPlugin, id),
+  createOutputDecoder: (id) => createSplitOutputDecoder(id),
+  listHostConnections: () => window.dbxPlugin.request("host.listConnections"),
+  confirmRiskyPaste: (text) => confirmRiskyPaste(text),
+  warnOnMultilinePaste: () => terminalBehavior.value.warnOnMultilinePaste,
+  preparePasteText: (text) => ({ payload: transformPasteText(text, terminalBehavior.value), bracketedPaste: terminalBehavior.value.bracketedPaste }),
+  sendInputToMain: (data) => sendTerminalBytes(data),
+  focusMainTerminal: () => terminal?.focus(), mainBracketedPasteMode: () => Boolean(terminal?.modes.bracketedPasteMode),
 });
 const {
   panes: splitPaneRecords,
@@ -1877,28 +1925,147 @@ const {
   pickOpen: splitPanePickOpen,
   pickLoading: splitPanePickLoading,
   pickRows: splitPanePickRows,
+  pickSaved: splitPanePickSaved,
   pickTarget: splitPanePickTarget,
+  canCloneSession: splitPaneCanCloneSession,
+  broadcastInput: splitPaneBroadcastInput,
+  maximizedPaneId: splitPaneMaximizedPaneId,
+  activePaneId: splitPaneActivePaneId,
 } = splitPane;
+useSplitShortcuts(splitPane);
+// —— 分屏窗格命令建议/补全上下文：全局只保留一份 useCommandSuggestions，
+// 当前激活窗格有自己的行缓冲（含回显失配恢复）与锚点；切回主终端/其他窗格
+// 时复位浮层。 ——
+interface SplitSuggestionLine {
+  sessionId: string;
+  line: string;
+  tracker: LineTrustTracker;
+}
+const splitSuggestionLines = new Map<string, SplitSuggestionLine>();
+
+function splitSuggestionPaneId(): string | null {
+  return splitPaneActivePaneId.value;
+}
+function splitSuggestionPane() {
+  const id = splitPaneActivePaneId.value;
+  return id ? splitPaneRecords.value.find((entry) => entry.id === id) : undefined;
+}
+function splitSuggestionStateFor(paneId: string, sessionId: string): SplitSuggestionLine {
+  let state = splitSuggestionLines.get(paneId);
+  if (!state || state.sessionId !== sessionId) {
+    state = { sessionId, line: "", tracker: new LineTrustTracker() };
+    splitSuggestionLines.set(paneId, state);
+  }
+  return state;
+}
+function splitSuggestionState(): SplitSuggestionLine | undefined {
+  const pane = splitSuggestionPane();
+  return pane?.sessionId ? splitSuggestionStateFor(pane.id, pane.sessionId) : undefined;
+}
+function splitSuggestionTerminal(): Terminal | undefined {
+  const id = splitPaneActivePaneId.value;
+  return id ? splitPane.runtimeFor(id)?.terminal : terminal;
+}
+function splitSuggestionHostFor(paneId: string): HTMLElement | null | undefined {
+  const parent = splitPane.runtimeFor(paneId)?.terminal?.element?.parentElement;
+  if (parent instanceof HTMLElement) return parent;
+  return document.querySelector<HTMLElement>(`.split-pane[data-split-pane-id="${paneId}"] .split-pane-host`);
+}
+function splitSuggestionHost(): HTMLElement | null | undefined {
+  const id = splitPaneActivePaneId.value;
+  return id ? splitSuggestionHostFor(id) : terminalHost.value;
+}
+function setSuggestionPendingInput(value: string): void {
+  if (splitSuggestionPaneId()) {
+    const state = splitSuggestionState();
+    if (state) {
+      state.line = value;
+      state.tracker.reset(true);
+    }
+    return;
+  }
+  pendingTerminalInput = value;
+  lineTrustTracker.reset(true);
+  // 同 trackPendingInput：整行替换（回填/接受）也改变行空态。
+  promptHintsLineEmpty.value = value === "";
+  flagHintLine.value = value;
+}
+function sendSuggestionTerminalBytes(bytes: Uint8Array): void {
+  const id = splitSuggestionPaneId();
+  if (!id) {
+    sendTerminalBytes(bytes);
+    return;
+  }
+  const pane = splitSuggestionPane();
+  if (!pane || pane.state !== "connected" || !splitPane.runtimeFor(id)?.terminal) return;
+  const text = new TextDecoder().decode(bytes);
+  if (/[^\x00-\x7f]/.test(text)) {
+    const encoded = encodeSplitPaneText(pane.connectionId, text);
+    if (encoded instanceof Uint8Array) {
+      if (splitSuggestionPaneId() === id && splitSuggestionPane()?.sessionId === pane.sessionId) {
+        splitPane.handlePaneInput(id, encoded);
+      }
+      return;
+    }
+    void encoded.then((value) => {
+      if (splitSuggestionPaneId() === id && splitSuggestionPane()?.sessionId === pane.sessionId) {
+        splitPane.handlePaneInput(id, value);
+      }
+    }).catch((cause: unknown) => showError(cause, "terminal"));
+    return;
+  }
+  splitPane.handlePaneInput(id, bytes);
+}
+function handleSplitTerminalInputData(paneId: string, data: string): void {
+  const pane = splitPaneRecords.value.find((entry) => entry.id === paneId);
+  if (!pane?.sessionId || pane.state !== "connected") return;
+  if (splitPaneActivePaneId.value !== paneId) splitPane.setActivePane(paneId);
+  const state = splitSuggestionStateFor(paneId, pane.sessionId);
+  const term = splitPane.runtimeFor(paneId)?.terminal;
+  state.tracker.onInput(data, state.line, readTerminalPromptSlice(term));
+  const lineBefore = state.line;
+  state.line = advanceSplitSuggestionLine(state.line, data);
+  completionController.lineChanged();
+  refreshSuggestionsAfterInput(data, lineBefore);
+}
+function splitSuggestionKey(paneId: string | null): string {
+  const pane = paneId ? splitPaneRecords.value.find((entry) => entry.id === paneId) : undefined;
+  return pane ? `${pane.id}:${pane.sessionId ?? ""}:${pane.terminalKey ?? ""}:${pane.state}` : "";
+}
+let activeSplitSuggestionKey = "";
+watch(splitPaneActivePaneId, (id) => {
+  activeSplitSuggestionKey = splitSuggestionKey(id);
+  resetSuggestionsForSession();
+}, { flush: "sync" });
+watch(splitPaneRecords, (panes) => {
+  const live = new Set(panes.map((entry) => entry.id));
+  for (const id of splitSuggestionLines.keys()) {
+    if (!live.has(id)) splitSuggestionLines.delete(id);
+  }
+  if (splitPaneActivePaneId.value) {
+    const nextKey = splitSuggestionKey(splitPaneActivePaneId.value);
+    if (nextKey !== activeSplitSuggestionKey) {
+      activeSplitSuggestionKey = nextKey;
+      resetSuggestionsForSession();
+    }
+  }
+});
 // —— 跨会话分屏菜单（工具条「服务器监控」旁的一级入口 + 右键）——
 const splitPaneMenuOpen = ref(false);
 /** 还能再开几个窗格（含主窗格上限 SPLIT_GROUP_MAX）。 */
-const splitPaneCountMax = computed(() => Math.max(1, SPLIT_GROUP_MAX - 1 - splitPaneRecords.value.length));
+const splitPaneCountMax = computed(() => Math.max(0, SPLIT_GROUP_MAX - 1 - splitPaneRecords.value.length));
 /**
- * 布局选择器里还能选到的「窗格总数」上限（含主窗格）：剩余配额 + 1。
- * 选择器的悬停状态在 SplitLayoutPicker 组件内部，父级只在这一只 computed
- * 上随分屏组变化更新（旧实现把 hover 放在 App.vue，鼠标每动一次整棵模板
- * 就重渲染，用户反馈「卡卡的」）。
+ * 布局选择器里能选到的「最终窗格总数」上限（含主窗格）。布局按最终总格数生效：
+ * 已有窗格算在选中的格子里，只补开缺少的空窗格，避免在已有分屏上重复叠加。
  */
-const splitLayoutMaxTotal = computed(() =>
-  Math.max(1, Math.min(SPLIT_GROUP_MAX, SPLIT_GROUP_MAX - splitPaneRecords.value.length)),
-);
+const splitLayoutMaxTotal = computed(() => SPLIT_GROUP_MAX);
 /**
  * 「田」字形平铺模式：选择器选了多行多列的矩形时，副屏不再挤在右侧窄条里，
  * 而是铺满整个终端区、主窗格占左上角一格的网格（用户反馈 2×2 被显示成
  * 「左一列 + 右一列三行」）。0 = 关闭，回到右侧列 / 底部横排。
  */
 const splitTileCols = ref(0);
-const splitTileMode = computed(() => splitTileCols.value > 1 && splitPaneRecords.value.length > 0);
+const splitTileMode = computed(() => splitPaneOpen.value && splitTileCols.value > 0 && splitPaneRecords.value.length > 0);
 const splitTile = computed(() => tileGeometry(splitTileCols.value, splitPaneRecords.value.length));
 watch(splitPaneRecords, (panes) => {
   if (panes.length < 2) splitTileCols.value = 0;
@@ -1988,6 +2155,7 @@ const connection = computed<ConnectionSummary>(() => {
           ? ("prompt" as const)
           : undefined,
     rdpClipboard: field("rdp_clipboard") === undefined ? undefined : field("rdp_clipboard") === true || field("rdp_clipboard") === "true",
+    terminalEncoding: sanitizeTerminalEncoding(field("terminal_encoding")),
   };
 });
 // sidecar 查询到的权威协议（connection/protocol）：真实宿主推给 webview 的
@@ -1996,6 +2164,44 @@ const connection = computed<ConnectionSummary>(() => {
 // 话，isRdpConnection 在真实宿主恒为 ssh 形态，SSH 专属入口全部漏出。
 // 连接切换（宿主改推另一连接）即失效，避免把上一连接的协议带给下一个连接。
 const storedConnectionProtocol = ref("");
+// #374 终端字符编码：工作台级状态，主终端/分屏/回放/AI 采集共用同一解码器
+// （TerminalStreamDecoder，跨 chunk carry 流式解码）。缺省跟随连接表单
+// terminal_encoding；右键菜单可临时切换（会话内生效，不回写表单、不重绘已
+// 渲染内容——Xshell 同款惯例）。切换同时重建 AI 采集解码器的标签。
+const terminalEncoding = ref<TerminalEncoding>("utf-8");
+const terminalCodec = new TerminalStreamDecoder("utf-8");
+/** #374：每个分屏窗格独立解码器；非当前主连接按 utf-8 兜底，避免共享流式 carry。 */
+function createSplitOutputDecoder(id: string): (data: Uint8Array) => Uint8Array {
+  const codec = new TerminalStreamDecoder(id === connectionId.value ? terminalEncoding.value : "utf-8");
+  return (bytes) => codec.decodeBytes(bytes);
+}
+let splitEncodeChain: Promise<void> = Promise.resolve();
+/** 分屏窗格文本输入编码：当前主连接非 UTF-8 时串行走 sidecar 编码；其余连接按解码同口径 UTF-8。 */
+function encodeSplitPaneText(id: string | undefined, text: string): Uint8Array | Promise<Uint8Array> {
+  if (terminalEncoding.value === "utf-8" || id !== connectionId.value) return new TextEncoder().encode(text);
+  const encoding = terminalEncoding.value;
+  return new Promise((resolve, reject) => {
+    splitEncodeChain = splitEncodeChain.then(async () => {
+      try {
+        const payload = await window.dbxPlugin.request<{ base64: string }>("ssh/terminal/encodeText", { encoding, text });
+        resolve(window.dbxPlugin.decodeBase64(payload.base64));
+      } catch (cause) { reject(cause); }
+    });
+  });
+}
+function makeAiOutputDecoder(encoding: TerminalEncoding): TextDecoder {
+  return new TextDecoder(encoding === "utf-8" ? "utf-8" : "gb18030", { fatal: false });
+}
+function applyTerminalEncoding(encoding: TerminalEncoding): void {
+  terminalEncoding.value = encoding;
+  terminalCodec.reset(encoding);
+  aiOutputDecoder = makeAiOutputDecoder(encoding);
+  splitPane.resetOutputDecoders(connectionId.value);
+}
+watch(() => connection.value.terminalEncoding, (value) => {
+  // 连接切换/重推一律复位为表单值（含 utf-8）：上一连接的临时切换不外溢。
+  applyTerminalEncoding(sanitizeTerminalEncoding(value));
+});
 const storedSerialConfig = ref<StoredSerialConfig | undefined>(undefined);
 watch(connectionId, () => {
   storedConnectionProtocol.value = "";
@@ -2648,7 +2854,7 @@ function createTerminal() {
     // 命令建议（P1-1）：行快照先于 trackPendingInput 取（\r 会清空行缓冲），
     // 之后按输入事件推进抑制门并刷新浮层。快速命令/粘贴/自动应答不走路由，
     // 天然不会触发浮层，也不会进入采集。
-    sendTerminalBytes(new TextEncoder().encode(data));
+    sendTerminalInputText(data);
     const lineBeforeInput = pendingTerminalInput;
     trackPendingInput(data);
     // 历史面板手动输入联动（issue #216 × #108 反馈二合并裁决）：
@@ -2758,6 +2964,13 @@ function setWebglEnabled(next: boolean) {
  */
 function handleTerminalKey(event: KeyboardEvent) {
   if (event.type !== "keydown") return true;
+  // 锁定键（Caps Lock/Num Lock/Scroll Lock）不产生终端字节，绝不交给 xterm：
+  // xterm 的 CompositionHelper 在组合期间遇到未特判的 keydown 会同步
+  // finalize 组合，把尚未上屏的拼音预输入提前发往 PTY，随后 compositionend
+  // 再发一次——正是中文输入法按 Caps Lock 时的「提前发送/重复输入」
+  // （fork 0.1.9 修复 1）。返回 false 只让 xterm 跳过，不 preventDefault
+  // （大小写锁定照常生效）。
+  if (isLockKeyEvent(event)) return false;
   // 右键菜单打开时暂停终端键盘捕获（P2-8）：按键归菜单导航，不落远端 shell
   // （macOS 直写路径已在 onData 包装层同步暂停）。不取消浏览器默认动作。
   if (terminalMenuOpen.value) return false;
@@ -3242,14 +3455,15 @@ function openHistoryPanel(focusSearch = false) {
   if (panelSessionId && !isLocalMode.value) void loadRemoteShellHistory(panelSessionId);
   // 前缀种子零命中时回落全量视图（面板开了却空屏比全量更费解）；其余照种子。
   let next = decorateHistoryEntries(
-    historyPanelPrefixMode.value ? filterHistoryEntriesByPrefix(commandHistory.value, historyPanelQuery.value) : filterHistoryEntries(commandHistory.value, ""),
+    historyPanelPrefixMode.value ? filterHistoryEntriesByPrefix(commandHistory.value, historyPanelQuery.value) : filterHistoryEntries(commandHistory.value, "", undefined, commandHistoryCounts.value),
     commandHistoryTimes.value,
     commandHistoryMeta.value,
+    commandHistoryCounts.value,
   );
   if (historyPanelPrefixMode.value && next.length === 0 && commandHistory.value.length > 0) {
     historyPanelPrefixMode.value = false;
     historyPanelQuery.value = "";
-    next = decorateHistoryEntries(filterHistoryEntries(commandHistory.value, ""), commandHistoryTimes.value, commandHistoryMeta.value);
+    next = decorateHistoryEntries(filterHistoryEntries(commandHistory.value, "", undefined, commandHistoryCounts.value), commandHistoryTimes.value, commandHistoryMeta.value, commandHistoryCounts.value);
   }
   historyPanelEntries.value = next;
   // shell ↑ 语义:初始高亮最底部(最新执行的命令/最新命中),↑ 一直往上翻更旧
@@ -3308,8 +3522,8 @@ function updateHistoryPanelFilter(syncLine = false) {
   if (!historyPanelOpen.value) return;
   const filtered = historyPanelPrefixMode.value
     ? filterHistoryEntriesByPrefix(commandHistory.value, historyPanelQuery.value)
-    : filterHistoryEntries(commandHistory.value, historyPanelQuery.value);
-  const next = decorateHistoryEntries(filtered, commandHistoryTimes.value, commandHistoryMeta.value);
+    : filterHistoryEntries(commandHistory.value, historyPanelQuery.value, undefined, commandHistoryCounts.value);
+  const next = decorateHistoryEntries(filtered, commandHistoryTimes.value, commandHistoryMeta.value, commandHistoryCounts.value);
   historyPanelEntries.value = next;
   historyPanelActiveIndex.value = clampHistoryPanelIndex(next.length - 1, next.length);
   historyPanelAnchor.value = readTerminalSuggestionAnchor();
@@ -3332,6 +3546,7 @@ function refreshHistoryPanelInPlace() {
     history: commandHistory.value,
     times: commandHistoryTimes.value,
     meta: commandHistoryMeta.value,
+    counts: commandHistoryCounts.value,
     inputLineUntouched: lineUntouched,
     originalLineEmpty: historyPanelOriginalLine.length === 0,
   });
@@ -3777,6 +3992,39 @@ const {
   isInteractivePromptPending: () => interactivePromptGatePending(),
   readTerminalCellFrame,
 });
+/** #374：终端输入文本路由。非 UTF-8 编码且含非 ASCII 的键入/粘贴（IME 上屏、
+ * 中文粘贴）经 `ssh/terminal/encodeText` 编码后走既有有序队列；纯 ASCII 直走
+ * 原快路径（GBK ASCII 兼容，键入延迟零变化）；utf-8 会话与本地终端完全走原
+ * 路径。zmodem/trzsz 传输期间输入在 resolveTerminalInputRoute 已分流到传输
+ * filter 原始路径，不经过本函数的编码分支。 */
+function sendTerminalInputText(text: string) {
+  if (terminalEncoding.value === "utf-8" || localSession.value || !/[^\x00-\x7f]/.test(text)) {
+    const bytes = new TextEncoder().encode(text);
+    sendTerminalBytes(bytes);
+    splitPane.broadcastInputFromMain(bytes, undefined, text);
+    return;
+  }
+  enqueueEncodedSshInput(text);
+}
+// encodeText 是异步 RPC：用 promise 链串行化，保证连续 IME 上屏/粘贴分块的
+// 入队顺序与用户输入顺序一致（单飞失败不阻塞后续输入，只弹错误）。
+let encodeInputChain: Promise<void> = Promise.resolve();
+function enqueueEncodedSshInput(text: string) {
+  encodeInputChain = encodeInputChain.then(async () => {
+    try {
+      const payload = await window.dbxPlugin.request<{ base64: string }>("ssh/terminal/encodeText", {
+        encoding: terminalEncoding.value,
+        text: text.replace(/\r\n|\r|\n/g, "\r"),
+      });
+      const bytes = window.dbxPlugin.decodeBase64(payload.base64);
+      sendTerminalBytes(bytes);
+      splitPane.broadcastInputFromMain(bytes, undefined, text);
+    } catch (cause) {
+      showError(cause, "terminal");
+    }
+  });
+}
+
 function sendTerminalBytes(data: Uint8Array) {
   // 串口会话优先：B1 主路径走 `serial/terminal/in/{id}` 二进制写通道（专用
   // 有序队列 + Stdin 流标签帧）；宿主报错（未知通道/旧 sidecar）一次性降级
@@ -3809,9 +4057,87 @@ function sendTerminalBytes(data: Uint8Array) {
   terminalInputQueue.enqueue(sessionId, normalizeTerminalInputBytes(data));
 }
 
+/** 分屏窗格复制：写入插件副本并尝试系统剪贴板（与主终端同一条降级链）。 */
+async function copySplitPaneSelection(paneTerminal: Terminal) {
+  const text = paneTerminal.getSelection();
+  if (!text) return;
+  terminalCopyCache.set(text);
+  try {
+    await writeClipboardText(text, clipboardDeps());
+    showNotice(t("terminalCopied"));
+  } catch {
+    showError(new Error(t("terminalCopyUnavailable")), "terminal");
+  }
+  paneTerminal.focus();
+}
+
+/** 分屏窗格右键粘贴：读系统剪贴板失败时回退插件副本/当前选区。 */
+async function pasteSplitPaneFromClipboard(paneId: string, paneTerminal: Terminal) {
+  let clipboardText: string | null = null;
+  let blocked = false;
+  try {
+    clipboardText = await readClipboardText(clipboardDeps());
+  } catch {
+    blocked = true;
+  }
+  const text = blocked
+    ? resolveTerminalPasteText({ cachedText: terminalCopyCache.get(), selectionText: paneTerminal.getSelection() || null })
+    : clipboardText || null;
+  if (!text) {
+    showError(new Error(t("terminalPasteUseShortcut")), "terminal");
+    paneTerminal.focus();
+    return;
+  }
+  await splitPane.handlePanePaste(paneId, text);
+}
+
+function onSplitPaneHostContextMenu(paneId: string, event: MouseEvent) {
+  const paneTerminal = splitPane.runtimeFor(paneId)?.terminal;
+  if (!paneTerminal) return;
+  const action = resolveRightClickBehavior(terminalBehavior.value, {
+    hasSelection: paneTerminal.hasSelection(),
+    shiftKey: event.shiftKey,
+  });
+  if (action === "copy" || (action === "menu" && paneTerminal.hasSelection())) {
+    void copySplitPaneSelection(paneTerminal);
+  } else if (action === "paste" || action === "menu") {
+    void pasteSplitPaneFromClipboard(paneId, paneTerminal);
+  }
+}
+
 /** 分屏副终端外观工厂：与主终端同一套字体/主题/行为项合成（createTerminal
  * 的精简版——副屏不挂搜索/建议/ZMODEM/OSC 扩展，保证行为面最小）。 */
-function createSplitPaneTerminal() {
+function onSplitPaneHostMiddleClick(paneId: string, event: MouseEvent) {
+  if (!terminalBehavior.value.pasteOnMiddleClick) return;
+  event.preventDefault();
+  const paneTerminal = splitPane.runtimeFor(paneId)?.terminal;
+  if (paneTerminal) void pasteSplitPaneFromClipboard(paneId, paneTerminal);
+}
+
+function isSplitFileDrag(event: DragEvent): boolean {
+  return Boolean(event.dataTransfer?.types.includes("Files"));
+}
+/** 分屏窗格内阻止文件拖放冒泡到主终端：上传落点/目标都是主连接，跨连接窗格拖入会传错主机与目录。 */
+function onSplitColumnDragEnter(event: DragEvent): void {
+  if (!isSplitFileDrag(event)) return;
+  terminalDragActive.value = false;
+  event.stopPropagation();
+}
+function onSplitColumnDragOver(event: DragEvent): void {
+  if (!isSplitFileDrag(event)) return;
+  terminalDragActive.value = false;
+  event.preventDefault();
+  event.stopPropagation();
+}
+function onSplitColumnDrop(event: DragEvent): void {
+  if (!isSplitFileDrag(event)) return;
+  terminalDragActive.value = false;
+  event.preventDefault();
+  event.stopPropagation();
+  showNotice(t("splitPaneFileDropUnsupported"));
+}
+
+function createSplitPaneTerminal(paneId: string) {
   const font = resolveTerminalFont(terminalFontOverride.value, {
     fontFamily: hostTerminalFontFamily(appearance.value),
     fontSize: appearance.value.terminal.fontSize,
@@ -3843,8 +4169,127 @@ function createSplitPaneTerminal() {
   paneTerminal.loadAddon(paneFit);
   paneTerminal.loadAddon(new Unicode11Addon());
   paneTerminal.unicode.activeVersion = "11";
+  const originalWrite = paneTerminal.write.bind(paneTerminal);
+  paneTerminal.write = ((data: string | Uint8Array, callback?: () => void) => {
+    const state = splitSuggestionLines.get(paneId);
+    const settledEpoch = state?.tracker.inputEpoch ?? 0;
+    originalWrite(data, () => {
+      callback?.();
+      const current = splitSuggestionLines.get(paneId);
+      const pane = splitPaneRecords.value.find((entry) => entry.id === paneId);
+      if (current && pane?.sessionId === current.sessionId) {
+        const recovered = current.tracker.tryRecoverOnSettle(settledEpoch, readTerminalPromptSlice(paneTerminal));
+        if (recovered !== null) {
+          current.line = recovered;
+          if (recovered && splitPaneActivePaneId.value === paneId) {
+            refreshSuggestionsAfterInput(recovered.slice(-1), recovered.slice(0, -1));
+          }
+        }
+      }
+      if (splitPaneActivePaneId.value === paneId) syncSuggestionAnchorsOnSettle();
+    });
+  }) as typeof paneTerminal.write;
+  paneTerminal.onData((data) => {
+    if (data) handleSplitTerminalInputData(paneId, data);
+  });
+  // 分屏与主终端一致的选中复制 / 键盘复制粘贴（Ctrl+V 放行原生 paste 事件）。
+  paneTerminal.onSelectionChange(() => {
+    if (!terminalBehavior.value.copyOnSelect || !paneTerminal.hasSelection()) return;
+    const selection = paneTerminal.getSelection();
+    if (!selection) return;
+    terminalCopyCache.set(selection);
+    void writeClipboardText(selection, clipboardDeps()).catch(() => undefined);
+  });
+  paneTerminal.attachCustomKeyEventHandler((event) => {
+    if (event.type !== "keydown") return true;
+    // 锁定键不产生终端字节，不进 xterm（组合中途按下会同步 finalize 预输入，
+    // 同主终端 handleTerminalKey；fork 0.1.9 修复 1）。不 preventDefault。
+    if (isLockKeyEvent(event)) return false;
+    if (splitPaneActivePaneId.value !== paneId) splitPane.setActivePane(paneId);
+    if (splitPaneActivePaneId.value === paneId) {
+      const consume = () => {
+        event.preventDefault();
+        event.stopPropagation();
+        return false;
+      };
+      if (completionOpen.value && handleCompletionKey(event)) return consume();
+      if (suggestionOpen.value && handleSuggestionKey(event)) return consume();
+      const combo = keyComboFromEvent(event);
+      const hotkey = combo ? matchTerminalHotkey(terminalHotkeys.value, combo) : null;
+      if (hotkey === "completions") {
+        if (!(historyPanelOpen.value || searchOpen.value) && paneTerminal.buffer.active.type !== "alternate") {
+          dismissPromptHints();
+          openCompletionsManually();
+        }
+        return consume();
+      }
+    }
+    const action = resolveTerminalKeyAction({
+      mod: applePlatform ? event.metaKey : event.ctrlKey,
+      shiftKey: event.shiftKey,
+      key: event.key,
+      hasSelection: paneTerminal.hasSelection(),
+    });
+    if (action === "paste") {
+      // 不取消默认动作：让原生 paste 事件触发 SplitTerminalPane 的捕获处理。
+      event.stopPropagation();
+      return false;
+    }
+    if (action === "copy") {
+      event.preventDefault();
+      event.stopPropagation();
+      void copySplitPaneSelection(paneTerminal);
+      return false;
+    }
+    return true;
+  });
   return { terminal: paneTerminal, fit: paneFit };
 }
+
+/** 主终端改字体/缩放/主题/行为设置时，已打开的分屏 xterm 同步同一套选项并重算 PTY 尺寸。 */
+function syncSplitTerminalOptions() {
+  const font = resolveTerminalFont(terminalFontOverride.value, {
+    fontFamily: hostTerminalFontFamily(appearance.value),
+    fontSize: appearance.value.terminal.fontSize,
+  });
+  const optionPatch = terminalOptionPatch(terminalAppearance.value.settings);
+  const behaviorPatch = terminalBehaviorOptionPatch(terminalBehavior.value);
+  const theme = terminalTheme();
+  const scrollback = splitPaneScrollback(behaviorPatch.scrollback, splitPane.panes.value.length);
+  for (const pane of splitPane.panes.value) {
+    const runtime = splitPane.runtimeFor(pane.id);
+    const term = runtime?.terminal;
+    if (!term) continue;
+    term.options.fontFamily = font.fontFamily;
+    term.options.fontSize = font.fontSize;
+    term.options.fontWeight = optionPatch.fontWeight;
+    term.options.fontWeightBold = optionPatch.fontWeightBold;
+    term.options.lineHeight = optionPatch.lineHeight;
+    term.options.letterSpacing = optionPatch.letterSpacing;
+    term.options.cursorBlink = optionPatch.cursorBlink;
+    term.options.cursorStyle = optionPatch.cursorStyle;
+    term.options.cursorInactiveStyle = optionPatch.cursorInactiveStyle;
+    term.options.drawBoldTextInBrightColors = optionPatch.drawBoldTextInBrightColors;
+    term.options.minimumContrastRatio = optionPatch.minimumContrastRatio;
+    term.options.scrollback = scrollback;
+    term.options.scrollOnUserInput = behaviorPatch.scrollOnUserInput;
+    term.options.wordSeparator = behaviorPatch.wordSeparator;
+    term.options.ignoreBracketedPasteMode = behaviorPatch.ignoreBracketedPasteMode;
+    term.options.macOptionIsMeta = behaviorPatch.macOptionIsMeta;
+    term.options.theme = theme;
+    try {
+      runtime?.fit?.fit();
+      splitPane.applyPaneNoWrap(pane.id);
+      if (term.cols > 0 && term.rows > 0) splitPane.resizePane(pane.id, term.cols, term.rows);
+    } catch {
+      /* 隐藏/最大化中的窗格等可见尺寸恢复后由 ResizeObserver 重算 */
+    }
+  }
+  scheduleFit();
+}
+watch([terminalFontOverride, terminalAppearance, terminalBehavior, appearance], () => syncSplitTerminalOptions(), { deep: true });
+// 窗格数变化时重算分屏 scrollback 均摊并补一次 fit（新增/关闭窗格后各格预算一致）。
+watch(() => splitPane.panes.value.length, () => syncSplitTerminalOptions());
 
 /** 分屏分隔条拖拽：column 模式横向拖调列宽（220px 下限）；row 模式（上下
  * 排列）纵向拖调副屏区高度（140px 下限）。拖拽方向与分隔条位置反向：
@@ -3872,7 +4317,30 @@ function onSplitDividerPointerDown(event: PointerEvent) {
 /** 切换 column（右列纵排）↔ row（底部横排）：方向由 composable 落盘，
  * 主终端与副屏 xterm 均由 resize/fit 链路自适应新几何。 */
 function onSplitDirectionToggle() {
+  // 田字/网格布局下再点方向按钮＝回到普通贴边分屏并切换方向，避免困在网格态。
+  splitTileCols.value = 0;
   splitPane.toggleDirection();
+  scheduleFit();
+}
+
+/** 右键菜单选「向右侧/向底部」：先退出田字/网格，再定方向并挑窗格会话。 */
+function onSplitChooseDirection(direction: "column" | "row") {
+  splitTileCols.value = 0;
+  splitPane.setDirection(direction);
+  onSplitPanePickNew();
+}
+
+/** 双击分隔条：按当前容器尺寸均分主/副区域，并记忆该比例（setWidth/setHeight 落盘）。 */
+function onSplitDividerDblClick() {
+  const container = paneContainer.value;
+  if (!container) return;
+  if (splitPaneDirection.value === "row") splitPane.setHeight(Math.round(container.clientHeight / 2));
+  else splitPane.setWidth(Math.round(container.clientWidth / 2));
+  scheduleFit();
+}
+
+function onSplitTemplateTileCols(cols: number) {
+  splitTileCols.value = cols;
   scheduleFit();
 }
 
@@ -3895,11 +4363,13 @@ function openSplitPaneMenu(): void {
  * lib/splitLayout.planSplitLayout 里，单测覆盖。
  */
 function onSplitLayoutCreate(rows: number, cols: number): void {
-  const plan = planSplitLayout(rows, cols, splitLayoutMaxTotal.value);
-  const remaining = Math.max(0, SPLIT_GROUP_MAX - 1 - splitPaneRecords.value.length);
-  const count = Math.min(plan.count, remaining);
-  if (count < 1) {
-    showNotice(t("splitPaneMaxPanes", { max: SPLIT_GROUP_MAX - 1 }));
+  const plan = planSplitLayout(rows, cols, SPLIT_GROUP_MAX);
+  const existing = splitPaneRecords.value.length;
+  const remaining = Math.max(0, SPLIT_GROUP_MAX - 1 - existing);
+  // 选中矩形是「含主窗格在内的最终窗格总数」：已有窗格占格，只补齐差额。
+  const count = Math.min(Math.max(plan.count - existing, 0), remaining);
+  if (plan.count < existing) {
+    showNotice(t("splitPaneLayoutTooSmall", { count: existing + 1 }));
     return;
   }
   splitPaneMenuOpen.value = false;
@@ -3907,12 +4377,10 @@ function onSplitLayoutCreate(rows: number, cols: number): void {
   const tile = (rows > 1 || cols > 1) && rows * cols >= 3;
   splitTileCols.value = tile ? Math.min(cols, 5) : 0;
   splitPane.setDirection(plan.direction);
-  if (!tile && plan.columns > 1 && count > 1) splitPaneSetGroupColumns(plan.columns);
-  const created = splitPane.addEmptyPanes(count);
-  if (created > 0) {
-    showNotice(t("splitPaneCreated", { count: created }));
-    scheduleFit();
-  }
+  if (!tile && plan.columns > 1 && plan.count > 1) splitPaneSetGroupColumns(plan.columns);
+  const created = count > 0 ? splitPane.addEmptyPanes(count) : 0;
+  if (created > 0) showNotice(t("splitPaneCreated", { count: created }));
+  scheduleFit();
 }
 
 /** 打开会话选择器：paneId=null 走「新建窗格」，否则填充/替换该窗格。 */
@@ -3930,8 +4398,7 @@ function onSplitPanePickNew(): void {
 /** 分屏栏显示开关（菜单项；与工具条按钮同语义）。 */
 function onSplitPanelToggle(): void {
   splitPaneMenuOpen.value = false;
-  if (splitPaneOpen.value) splitPane.toggleSplit();
-  else splitPane.splitOpen.value = true;
+  splitPane.toggleSplit();
   scheduleFit();
 }
 
@@ -3949,6 +4416,17 @@ function splitPaneRowLabel(row: { username?: string; host?: string; port?: numbe
   const host = typeof row.host === "string" && row.host ? row.host : "";
   const endpoint = user && host ? `${user}@${host}` : host || "?";
   return typeof row.port === "number" && row.port > 0 ? `${endpoint}:${row.port}` : endpoint;
+}
+
+/** 已保存 SSH 连接行的显示名（连接名优先，缺省回落 id）。 */
+function splitPaneSavedLabel(row: { id: string; name?: string }): string {
+  return row.name?.trim() || row.id;
+}
+
+/** 已保存连接行的悬停提示：连接名 + user@host[:port]。 */
+function splitPaneSavedTitle(row: { id: string; name?: string; username?: string; host?: string; port?: number }): string {
+  const endpoint = row.host ? splitPaneRowLabel(row) : "";
+  return [splitPaneSavedLabel(row), endpoint].filter(Boolean).join(" · ");
 }
 
 /** 主终端容器让位样式：column 模式供 --dbx-split-width 收窄右缘；row 模式
@@ -3973,9 +4451,14 @@ const splitHostStyle = computed<Record<string, string>>(() => {
 /** 田字形：只收窄主终端宿主（xterm 画布）到左上角一格，分屏网格仍铺满整个终端区。 */
 const splitTileHostStyle = computed<Record<string, string> | undefined>(() => {
   if (!splitTileMode.value) return undefined;
+  const barInset = connected.value && batchBarOpen.value ? (batchBarTall.value ? 84 : 42) : 0;
+  const markerInset = commandMarker.installed ? 24 : 0;
+  const extra = barInset + markerInset;
   return {
     right: `${splitTile.value.mainRightPercent}%`,
-    bottom: `${splitTile.value.mainBottomPercent}%`,
+    bottom: extra
+      ? `calc(${splitTile.value.mainBottomPercent}% + ${extra}px)`
+      : `${splitTile.value.mainBottomPercent}%`,
   };
 });
 
@@ -4291,7 +4774,10 @@ function writeTerminalOutput(data: Uint8Array) {
   // 字节：变换器只做插入，帧本身原样保留。
   const suppressPromptNewline = terminalTransferBusy.value || terminal?.buffer.active.type === "alternate";
   latestOutputInputEpoch = lineTrustTracker.inputEpoch;
-  terminalWriteThrottle.write(promptNewline.push(data, { suppressInsert: suppressPromptNewline }));
+  // #374：渲染边界解码（utf-8 原引用透传；gbk/gb18030 解码→UTF-8 字节，
+  // 写入链/throttle/outputGate 的字节契约不变）。zmodem/trzsz 帧在
+  // consumeFrameViaZmodem 已分流，天然不经过本点。
+  terminalWriteThrottle.write(terminalCodec.decodeBytes(promptNewline.push(data, { suppressInsert: suppressPromptNewline })));
 }
 
 /**
@@ -4552,8 +5038,8 @@ function drainTerminalFrames() {
         if (state === "ssh-transport-disconnected" && session.value?.sessionId) {
           terminalTransportWatch.reportUnavailable(session.value.sessionId);
         }
-        // 主会话随 transport 断开：非镜像副屏共用同一 transport，一并落断开态。
-        splitPane.notifyMainDisconnected();
+        // 仅 transport 断开时兜底联动同连接非镜像副屏（主 shell exit/killed 只影响主终端）。
+        if (state === "ssh-transport-disconnected") splitPane.notifyMainDisconnected(connectionId.value);
       }
     } else {
       consumeFrameViaZmodem(segment.data);
@@ -8200,7 +8686,13 @@ async function sendConfirmedPaste(text: string, options?: { imitativeTyping?: bo
   // 仿键入通道（重跑命令要立刻回车执行）不包裹，否则回车被 2004 吞执行不了。
   const negotiated = Boolean(terminal?.modes.bracketedPasteMode) && terminalBehavior.value.bracketedPaste;
   const wirePayload = bracketedPasteWirePayload(payload, { negotiated, imitativeTyping: options?.imitativeTyping === true });
-  sendTerminalBytes(new TextEncoder().encode(wirePayload));
+  const pasteBytes = new TextEncoder().encode(wirePayload);
+  sendTerminalBytes(pasteBytes);
+  splitPane.broadcastInputFromMain(pasteBytes, {
+    payload,
+    bracketedPaste: terminalBehavior.value.bracketedPaste,
+    imitativeTyping: options?.imitativeTyping === true,
+  });
   terminal?.focus();
 }
 
@@ -8308,14 +8800,38 @@ function persistCommandHistoryMeta() {
   }
 }
 
+// —— 使用次数分桶（吸收 dbx-plugin-remotex 0.1.9）：结构与时间映射同款。
+// 写前以命令环为存续集修剪（wire 为 [{c,n}]），读回支持旧档全局数组迁移。
+function loadCommandHistoryCountsBuckets(): Record<string, Record<string, number>> {
+  try {
+    return sanitizeHistoryCountsBuckets(JSON.parse(pluginStore.getItem(COMMAND_HISTORY_COUNTS_KEY) || "null"), { legacyScope: HISTORY_SCOPE_LOCAL }, commandHistoryLimit.value);
+  } catch {
+    return {};
+  }
+}
+
+function persistCommandHistoryCounts() {
+  try {
+    pluginStore.setItem(COMMAND_HISTORY_COUNTS_KEY, JSON.stringify(pruneHistoryCountsBuckets(historyCountsBuckets.value, historyBuckets.value)));
+  } catch {
+    // 存储不可用时次数仅保留在内存中（徽标/频次排序回退为不计次）。
+  }
+}
+
 /**
- * 终端命令历史的统一采集口：命令环 + 执行时间映射同步推进、一并持久化。
- * 四个采集点（trackPendingInput 回车行兜底 / OSC 633 E 帧 / 批量发送 /
+ * 终端命令历史的统一采集口：命令环 + 执行时间映射 + 使用次数同步推进、一并
+ * 持久化。四个采集点（trackPendingInput 回车行兜底 / OSC 633 E 帧 / 批量发送 /
  * 建议自动执行）共用，保证环与时间映射不漂移。
  */
 function pushTerminalCommandHistory(command: string) {
   commandHistory.value = pushCommandHistory(commandHistory.value, command, commandHistoryLimit.value);
   commandHistoryTimes.value = recordHistoryTime(commandHistoryTimes.value, command, Date.now(), commandHistoryLimit.value);
+  // 频次只记可持久化命令：敏感命令不进持久层，次数分桶若照记会在 prune 时
+  // 把命令文本随 wire 写出，绕过环的逐桶过滤——宁缺毋滥。
+  if (isPersistableCommand(command)) {
+    commandHistoryCounts.value = recordHistoryCount(commandHistoryCounts.value, command);
+    persistCommandHistoryCounts();
+  }
   persistCommandHistory();
   persistCommandHistoryTimes();
 }
@@ -8487,6 +9003,10 @@ const {
   batchTargets,
   batchSelected,
   homeDir: computed(() => sftpHomePath.value || currentPath.value || "/"),
+  // issue #370：进入上传模式时目标目录预填终端 cwd（OSC 7/633 跟踪，与拖拽
+  // 上传同源解析链），cwd 未知回落上次使用目录/主目录。
+  terminalCwd,
+  sftpHomePath,
   fileInput: batchUploadInput,
 });
 
@@ -8542,6 +9062,27 @@ function toggleSessionMenu() {
     sessionMenuShellOpen.value = false;
     sessionMenuShellPickOpen.value = false;
   }
+}
+
+// 自定义当前工作台会话标题（宿主 tab 名）；连接名轮询刷新不覆盖自定义标题。
+function openSessionTitleDialog() {
+  sessionMenuOpen.value = false;
+  const name = (hostContext.value.connection as { name?: string } | undefined)?.name ?? "";
+  sessionTitleDraft.value = sessionTitleOverride.value || name;
+  sessionTitleDialogOpen.value = true;
+}
+
+function submitSessionTitle() {
+  const title = sessionTitleDraft.value.trim().slice(0, 80);
+  if (!title) return;
+  sessionTitleOverride.value = title;
+  sessionTitleDialogOpen.value = false;
+}
+
+function onSessionTitleKeydown(event: KeyboardEvent) {
+  if (event.key !== "Enter" || event.isComposing) return;
+  event.preventDefault();
+  submitSessionTitle();
 }
 
 // 下拉内切到 shell 选项视图：同弹层视图切换，菜单不关，顺带懒加载 shell 列表。
@@ -9129,6 +9670,7 @@ const modalOpenStates = computed(() => [
   newFileDialog.value,
   // 跨会话发送（issue #334 阶段 1）：模板顺序在 newFile 之后、SFTP 对话框区。
   !!relayPrompt.value,
+  sessionTitleDialogOpen.value,
   operationDialog.value,
   symlinkDialog.value !== null,
   watchModifiedQueue.value.length > 0,
@@ -9290,6 +9832,14 @@ function onDocumentKeydown(event: KeyboardEvent) {
   }
   if (newFileDialog.value) {
     newFileDialog.value = false;
+    return;
+  }
+  if (splitPanePickOpen.value) {
+    splitPane.closePicker();
+    return;
+  }
+  if (sessionTitleDialogOpen.value) {
+    sessionTitleDialogOpen.value = false;
     return;
   }
   if (operationDialog.value) {
@@ -9788,9 +10338,9 @@ function passwordPromptOnScreen(): boolean {
 // 终端交互提示采样（issue #150 及其反馈扩展）：光标行邻域命中询问输入/
 // 选择提示（动态码、密码、选择菜单、y/n 确认）→「交互待答态」。纯判定在
 // lib/interactivePromptGuard，这里只做 xterm buffer 读取。
-function interactivePromptOnScreen(): boolean {
+function interactivePromptOnScreen(term: Terminal | undefined = terminal): boolean {
   try {
-    const buffer = terminal?.buffer.active;
+    const buffer = term?.buffer.active;
     if (!buffer || buffer.type !== "normal") return false;
     const row = buffer.baseY + Math.min(buffer.cursorY, buffer.length - 1);
     return interactivePromptNearCursor(row, (line) => buffer.getLine(line)?.translateToString(true) ?? "");
@@ -9800,10 +10350,10 @@ function interactivePromptOnScreen(): boolean {
 }
 /** 「终端交互提示待答」门：交互提示行在场（远端询问输入/要求选择）或连接
  *  挑战弹窗未决（host-key/连接挑战 workbench 回退）任一成立。惰性求值：仅
- *  键入/按键期采样，无 setup 顺序约束。 */
-function interactivePromptGatePending(): boolean {
+ *  键入/按键期采样，无 setup 顺序约束；分屏上下文传入活动窗格终端。 */
+function interactivePromptGatePending(term: Terminal | undefined = terminal): boolean {
   return isInteractivePromptPending({
-    promptLineOnScreen: interactivePromptOnScreen(),
+    promptLineOnScreen: interactivePromptOnScreen(term),
     challengeDialogPending: !!hostKeyPrompt.value,
   });
 }
@@ -10048,6 +10598,7 @@ function flagHintsSource(command: string): string {
                 <button v-if="!localUiMode && !isRdpConnection" class="session-menu-item" :disabled="!connectionId" @click="sessionMenuOpen = false; openNewSessionTab();"><SquarePlus />{{ t("newSessionTab") }}</button>
                 <button v-if="!bastionMode && !localUiMode && !isRdpConnection" class="session-menu-item" :disabled="!connectionId || !connected" @click="sessionMenuOpen = false; openCopiedSessionTab();"><Copy />{{ t("copySessionTab") }}</button>
                 <button v-if="!bastionMode && !localUiMode && !isRdpConnection" class="session-menu-item" :disabled="!connectionId || !connected" @click="sessionMenuOpen = false; openCommandSessionTab();"><TerminalIcon />{{ t("spawnSessionTab") }}</button>
+                <button v-if="!localUiMode && !isRdpConnection" class="session-menu-item" :disabled="!connectionId" @click="openSessionTitleDialog"><Pencil />{{ t("sessionTitleRename") }}</button>
                 <template v-if="!localUiMode"><hr class="session-menu-separator" /></template>
                 <!-- 本地终端：sidecar 所在机器的登录 shell。与 SSH 会话互斥展示，
                      已连接时经确认先关 SSH；退出态由终端覆盖层提供重开出口。
@@ -10211,12 +10762,13 @@ function flagHintsSource(command: string): string {
                    矩形的列×行就是分屏预览，点一下按该矩形摆空窗格。 -->
               <section class="split-menu-section">
                 <span class="split-menu-label">{{ t("splitPaneLayoutLabel") }}</span>
-                <div v-if="splitPaneCountMax <= 1" class="split-menu-hint">{{ t("splitPaneMaxPanes", { max: SPLIT_GROUP_MAX - 1 }) }}</div>
+                <div v-if="splitPaneCountMax <= 0" class="split-menu-hint">{{ t("splitPaneMaxPanes", { max: SPLIT_GROUP_MAX - 1 }) }}</div>
                 <template v-else>
                   <SplitLayoutPicker :max-total="splitLayoutMaxTotal" :t="t" @create="onSplitLayoutCreate" />
                 </template>
               </section>
               <hr class="session-menu-separator" />
+              <button type="button" class="session-menu-item" :disabled="!connected || !splitPaneCanCloneSession" @click="splitPaneMenuOpen = false; splitPane.cloneSessionInto(null)"><Copy /><span>{{ t("copySessionTab") }}</span></button>
               <button type="button" class="session-menu-item" @click="onSplitPanePickNew()"><TerminalIcon /><span>{{ t("splitPaneMirror") }}</span></button>
               <button type="button" class="session-menu-item" @click="onSplitPanelToggle()"><LayoutGrid /><span>{{ splitPaneOpen ? t("splitPaneHide") : t("splitPaneShow") }}</span></button>
               <p class="split-menu-hint">{{ t("splitPaneMenuHint") }}</p>
@@ -10512,7 +11064,7 @@ function flagHintsSource(command: string): string {
     <section ref="paneContainer" :class="orderedPaneClass" :style="paneSplitStyle">
       <ContextMenu :open="terminalMenuOpen" @update:open="(open) => { if (!open) terminalMenuOpen = false; }">
         <ContextMenuTrigger as-child>
-      <section class="terminal-pane" :class="{ 'drag-active': terminalDragActive, 'batch-bar-open': connected && batchBarOpen, 'batch-bar-tall': batchBarTall, 'marker-visible': commandMarker.installed, 'gutter-visible': gutterPaneVisible, 'wallpaper-active': wallpaperActive, ...transferBusyPaneClass(terminalTransferBusy) }" :style="[terminalBasis, gutterPaneStyle, splitHostStyle]" @contextmenu="showTerminalMenu" @dragenter.prevent="onTerminalDragEnter" @dragover.prevent @dragleave="onTerminalDragLeave" @drop.prevent="onTerminalDrop($event)">
+      <section class="terminal-pane" :class="{ 'drag-active': terminalDragActive, 'batch-bar-open': connected && batchBarOpen, 'batch-bar-tall': batchBarTall, 'marker-visible': commandMarker.installed, 'gutter-visible': gutterPaneVisible, 'wallpaper-active': wallpaperActive, 'split-maximized': Boolean(splitPaneMaximizedPaneId), ...transferBusyPaneClass(terminalTransferBusy) }" :style="[terminalBasis, gutterPaneStyle, splitHostStyle]" @contextmenu="showTerminalMenu" @dragenter.prevent="onTerminalDragEnter" @dragover.prevent @dragleave="onTerminalDragLeave" @drop.prevent="onTerminalDrop($event)">
         <!-- P2-9 背景图层：pointer-events:none 垫底（DOM 序先于 terminal-host），
              透明度 0.1-0.9 由设置页滑杆控制；开启期间强制 DOM 渲染器透出本层。 -->
         <div v-if="wallpaperActive" class="terminal-wallpaper" :style="{ backgroundImage: `url(${wallpaperDataUrl})`, opacity: wallpaperOpacity / 100 }" aria-hidden="true" />
@@ -10520,15 +11072,18 @@ function flagHintsSource(command: string): string {
              低于浮层 z-index 2），xterm 左 padding 随 --dbx-gutter-width 加宽，
              不遮文本；drop-overlay/搜索面板/诊断浮层定位不受影响。 -->
         <TerminalGutter v-if="gutterVisible" :rows="gutterRows" :width="gutterWidth" />
-        <div ref="terminalHost" class="terminal-host" :class="{ 'bell-flash': terminalBellFlash, 'terminal-h-scroll': terminalBehavior.noWrap }" :style="splitTileHostStyle" @mousedown.middle="handleTerminalMiddleClick" />
+        <div ref="terminalHost" class="terminal-host" data-split-main="true" :class="{ 'bell-flash': terminalBellFlash, 'terminal-h-scroll': terminalBehavior.noWrap }" :style="splitTileHostStyle" @mousedown.middle="handleTerminalMiddleClick" @pointerdown="splitPane.setActivePane(null)" />
         <!-- 分屏副终端列（对标 CRT tiled sessions）：绝对定位贴右缘，宽度可拖
              分隔条调整（偏好落 ssh-split-pane-width）；主 terminal-host 经
              .split-active 收窄右缘让位。窗格纵向堆叠，副屏各自独立 xterm。 -->
-        <template v-if="splitPaneOpen && splitPaneRecords.length">
-          <div v-if="!splitTileMode" class="split-divider" :class="{ 'split-divider-row': splitPaneDirection === 'row' }" :aria-orientation="splitPaneDirection === 'row' ? 'horizontal' : 'vertical'" role="separator" @pointerdown.prevent="onSplitDividerPointerDown" />
-          <div
+        <template v-if="splitPaneRecords.length">
+          <div v-if="!splitTileMode" v-show="splitPaneOpen" class="split-divider" :class="{ 'split-divider-row': splitPaneDirection === 'row' }" :aria-orientation="splitPaneDirection === 'row' ? 'horizontal' : 'vertical'" role="separator" @pointerdown.prevent="onSplitDividerPointerDown" @dblclick="onSplitDividerDblClick" />
+          <div v-show="splitPaneOpen"
             class="split-column"
             :class="{ 'split-row': splitPaneDirection === 'row', 'split-grid': splitPaneGrid, 'split-grid-fixed': splitPaneGrid && splitPaneGroupColumns > 0, 'split-tile': splitTileMode }"
+            @dragenter="onSplitColumnDragEnter"
+            @dragover="onSplitColumnDragOver"
+            @drop="onSplitColumnDrop"
             :style="splitTileMode
               ? { '--dbx-tile-cols': splitTile.columns, '--dbx-tile-rows': splitTile.rows }
               : splitPaneDirection === 'row'
@@ -10538,6 +11093,11 @@ function flagHintsSource(command: string): string {
             <!-- 田字形：第一格留给主窗格（主 terminal-host 用 right/bottom 留白占住），
                  从第二格开始行主序铺副窗格。 -->
             <div v-if="splitTileMode" class="split-tile-main-slot" aria-hidden="true" />
+            <div v-if="splitPaneBroadcastInput" class="split-broadcast-bar" role="status">
+              <Radio :size="13" aria-hidden="true" />
+              <span>{{ t("splitPaneBroadcastOn") }}</span>
+              <button type="button" class="split-broadcast-off" :title="t('splitPaneBroadcastOff')" :aria-label="t('splitPaneBroadcastOff')" @click="splitPane.toggleBroadcastInput()"><X :size="12" aria-hidden="true" /></button>
+            </div>
             <div v-if="splitPaneGrid && !splitTileMode" class="split-grid-bar">
               <span class="split-grid-bar-label">{{ t("splitGroupColumns") }}</span>
               <button
@@ -10551,25 +11111,78 @@ function flagHintsSource(command: string): string {
               >{{ choice === 0 ? t("splitGroupColumnsAuto") : choice }}</button>
             </div>
             <SplitTerminalPane
-              v-for="entry in splitPaneRecords"
+              v-for="(entry, i) in splitPaneRecords"
               :key="entry.id"
               :pane="entry"
               :split="splitPane"
               :t="t"
               :no-wrap="terminalBehavior.noWrap"
               :grid="splitPaneGrid"
+              :index="i"
+              :active="splitPaneActivePaneId === entry.id"
+              :maximized="splitPaneMaximizedPaneId === entry.id"
+              :broadcast="splitPaneBroadcastInput"
+              :broadcast-muted="splitPane.isBroadcastMuted(entry.id)"
               @move="(delta) => splitPaneMovePane(entry.id, delta)"
               @pick="openSplitPanePicker(entry.id)"
-            />
+              @clone="splitPaneMenuOpen = false; splitPane.cloneSessionInto(entry.id)"
+              @swap="(sourceId) => splitPane.swapPanes(sourceId, entry.id)"
+              @host-contextmenu="(event) => onSplitPaneHostContextMenu(entry.id, event)"
+              @host-middleclick="(event) => onSplitPaneHostMiddleClick(entry.id, event)"
+              @host-wheel="(event) => adjustTerminalZoom(event.deltaY < 0 ? 1 : -1)"
+            >
+              <template #overlay>
+                <template v-if="splitPaneActivePaneId === entry.id">
+                  <CommandSuggestions
+                    v-if="suggestionOpen && suggestionItems.length"
+                    :items="suggestionItems"
+                    :active-index="suggestionActiveIndex"
+                    :anchor="suggestionAnchor"
+                    :viewport="suggestionViewport"
+                    :t="t"
+                    @activate="(index) => (suggestionActiveIndex = index)"
+                    @fill="fillSuggestion"
+                    @ignore="ignoreSuggestion"
+                  />
+                  <CompletionMenu
+                    v-if="completionOpen && (completionItems.length || completionLoading)"
+                    :items="completionItems"
+                    :active-index="completionActiveIndex"
+                    :anchor="completionAnchor"
+                    :viewport="suggestionViewport"
+                    :loading="completionLoading"
+                    :t="t"
+                    @activate="activateCompletion"
+                    @accept="acceptCompletionRow"
+                  />
+                </template>
+              </template>
+            </SplitTerminalPane>
             <div v-if="splitPanePickOpen" class="split-picker">
               <header class="split-picker-head">
                 <h3>{{ splitPanePickTitle }}</h3>
                 <button type="button" class="icon-button compact" :title="t('cancel')" :aria-label="t('cancel')" @click="splitPane.closePicker()"><X /></button>
               </header>
+              <button v-if="splitPaneCanCloneSession" type="button" class="session-menu-item split-picker-row split-picker-clone" :title="t('copySessionTab')" @click="splitPaneMenuOpen = false; splitPane.cloneSessionInto(splitPanePickTarget)"><Copy /><span>{{ t("copySessionTab") }}</span></button>
               <div v-if="splitPanePickLoading" class="empty compact"><Loader2 class="spinning" />{{ t("loading") }}</div>
               <template v-else>
-                <!-- 当前存活会话：跨 tab / 跨连接的镜像来源。连接编排归宿主
-                     （#327 结论：插件不提供保存连接的一键式拨号入口），这里只做镜像。 -->
+                <!-- 已保存的 SSH 连接（含未打开）：点击先 reopenConnection 回推凭据再开会话；
+                     已连接的保存连接复用当前存活会话 transport。 -->
+                <section v-if="splitPanePickSaved.length" class="split-picker-section">
+                  <span class="split-picker-section-label">{{ t("splitPaneSavedLabel") }}</span>
+                  <button
+                    v-for="row in splitPanePickSaved"
+                    :key="`saved-${row.id}`"
+                    type="button"
+                    class="session-menu-item split-picker-row"
+                    :title="splitPaneSavedTitle(row)"
+                    @click="splitPane.attachSavedConnection(row)"
+                  >
+                    <TerminalIcon /><span class="mono">{{ splitPaneSavedLabel(row) }}</span>
+                  </button>
+                </section>
+                <!-- 存活会话列表是复制来源：选中即在来源会话的已认证 transport 上
+                     另开独立 PTY（新会话归属本工作台，不再镜像原 sessionId）。 -->
                 <section v-if="splitPanePickRows.length" class="split-picker-section">
                   <span class="split-picker-section-label">{{ t("splitPaneActiveLabel") }}</span>
                   <button
@@ -10582,13 +11195,14 @@ function flagHintsSource(command: string): string {
                     <TerminalIcon /><span class="mono">{{ splitPaneRowLabel(row) }}</span>
                   </button>
                 </section>
-                <p v-if="!splitPanePickRows.length" class="muted split-picker-empty">{{ t("splitPaneNoOtherSessions") }}</p>
+                <p v-if="!splitPanePickSaved.length && !splitPanePickRows.length" class="muted split-picker-empty">{{ t("splitPaneNoOtherSessions") }}</p>
               </template>
             </div>
             <!-- 工具条悬浮化（图标按钮 + tooltip 承担文案）：绝对定位钉在分屏区
                  右下角，不再作为 flex 项挤占窗格空间（此前 row 模式下带文字按钮
                  会吃掉一整列宽度并换行成高条）。平时半透明，悬停/聚焦显形。 -->
             <div class="split-footer">
+              <button type="button" class="split-footer-button" :class="{ 'is-active': splitPaneBroadcastInput }" :title="t(splitPaneBroadcastInput ? 'splitPaneBroadcastOff' : 'splitPaneBroadcast')" :aria-label="t(splitPaneBroadcastInput ? 'splitPaneBroadcastOff' : 'splitPaneBroadcast')" :aria-pressed="splitPaneBroadcastInput" @click="splitPane.toggleBroadcastInput()"><Radio /></button>
               <button type="button" class="split-footer-button" :title="t('splitPaneLayout')" :aria-label="t('splitPaneLayout')" @click="onSplitDirectionToggle">
                 <Rows3 v-if="splitPaneDirection === 'column'" /><Columns3 v-else />
               </button>
@@ -10597,6 +11211,8 @@ function flagHintsSource(command: string): string {
               <button type="button" class="split-footer-button" :disabled="splitPaneRecords.length >= 3" :title="t('splitPaneQuickFill')" :aria-label="t('splitPaneQuickFill')" @click="splitPane.addPanes(3)"><LayoutGrid /></button>
               <button type="button" class="split-footer-button" :disabled="splitPaneRecords.length >= 3" :title="t('splitPaneAdd')" :aria-label="t('splitPaneAdd')" @click="splitPane.addPane()"><Plus /></button>
               <button type="button" class="split-footer-button" :title="t('splitPaneMirror')" :aria-label="t('splitPaneMirror')" @click="splitPane.openPicker()"><TerminalIcon /></button>
+              <SplitQuickMenu :commands="quickCommands" :split="splitPane" :t="t" />
+              <SplitTemplateMenu :split="splitPane" :tile-cols="splitTileCols" :set-tile-cols="onSplitTemplateTileCols" :main-connection-id="connectionId" :main-session-id="session?.sessionId" :main-connected="connected" :t="t" :notify="showNotice" @applied="scheduleFit" />
             </div>
           </div>
         </template>
@@ -10651,7 +11267,7 @@ function flagHintsSource(command: string): string {
         <!-- 命令模糊建议浮层（P1-1）：锚点为光标像素坐标，读不到时贴终端底部；
              键盘（↑↓/Tab/Enter/Esc）由 handleTerminalKey 在浮层开启时优先消费。 -->
         <CommandSuggestions
-          v-if="suggestionOpen && suggestionItems.length"
+          v-if="!splitPaneActivePaneId && suggestionOpen && suggestionItems.length"
           :items="suggestionItems"
           :active-index="suggestionActiveIndex"
           :anchor="suggestionAnchor"
@@ -10667,7 +11283,7 @@ function flagHintsSource(command: string): string {
              generator 在途且无静态候选时显示 loading 占位行（Tab/Enter 放行
              shell，keyboard.ts loading 态）。 -->
         <CompletionMenu
-          v-if="completionOpen && (completionItems.length || completionLoading)"
+          v-if="!splitPaneActivePaneId && completionOpen && (completionItems.length || completionLoading)"
           :items="completionItems"
           :active-index="completionActiveIndex"
           :anchor="completionAnchor"
@@ -11333,12 +11949,24 @@ function flagHintsSource(command: string): string {
           <ContextMenuItem @select="selectAllTerminal"><TextSelect />{{ t("terminalSelectAll") }}</ContextMenuItem>
           <ContextMenuItem @select="openTerminalSearch"><Search />{{ t("terminalSearch.open") }}</ContextMenuItem>
           <ContextMenuItem @select="clearTerminal"><Eraser />{{ t("terminalClear") }}</ContextMenuItem>
+          <!-- #374 终端字符编码：会话内临时切换（不回写连接表单；已渲染内容
+               不重绘）。仅 SSH 终端暴露（本地/RDP 无编码语义）。 -->
+          <ContextMenuSub v-if="!localUiMode && !isRdpConnection">
+            <ContextMenuSubTrigger class="gap-2"><Languages />{{ t("terminalEncoding.menu") }}<ChevronRight class="ml-auto opacity-60" /></ContextMenuSubTrigger>
+            <ContextMenuSubContent class="min-w-44">
+              <ContextMenuItem v-for="encoding in TERMINAL_ENCODINGS" :key="encoding" @select="applyTerminalEncoding(encoding)">
+                <Check v-if="terminalEncoding === encoding" class="size-4" />
+                <span v-else class="size-4" aria-hidden="true" />
+                {{ t(`terminalEncoding.${encoding}`) }}
+              </ContextMenuItem>
+            </ContextMenuSubContent>
+          </ContextMenuSub>
           <!-- #304 快速分屏入口下沉到右键菜单：一次动作并行开满窗格（SSH 模式专属），
                分屏未开时首个成功会话会把分屏栏带出来，无需先点工具条按钮。 -->
           <ContextMenuItem v-if="!localUiMode && !isRdpConnection" :disabled="!connected" @select="splitPane.addPanes(3)"><LayoutGrid />{{ t("splitPaneQuickFill") }}</ContextMenuItem>
           <!-- 右键分屏（跨会话）：先定方向，再挑一格存活会话填进新窗格。 -->
-          <ContextMenuItem v-if="!localUiMode && !isRdpConnection" :disabled="!connected" @select="splitPane.setDirection('column'); onSplitPanePickNew()"><Columns3 />{{ t("splitPaneDirectionRight") }}</ContextMenuItem>
-          <ContextMenuItem v-if="!localUiMode && !isRdpConnection" :disabled="!connected" @select="splitPane.setDirection('row'); onSplitPanePickNew()"><Rows3 />{{ t("splitPaneDirectionBottom") }}</ContextMenuItem>
+          <ContextMenuItem v-if="!localUiMode && !isRdpConnection" :disabled="!connected" @select="onSplitChooseDirection('column')"><Columns3 />{{ t("splitPaneDirectionRight") }}</ContextMenuItem>
+          <ContextMenuItem v-if="!localUiMode && !isRdpConnection" :disabled="!connected" @select="onSplitChooseDirection('row')"><Rows3 />{{ t("splitPaneDirectionBottom") }}</ContextMenuItem>
           <ContextMenuItem :disabled="!connected" @select="sendSudoRefresh"><ShieldCheck />{{ t("sudoRefresh.title") }}</ContextMenuItem>
           <ContextMenuSeparator />
           <ContextMenuItem :disabled="!connected || terminalTransferBusy || !canWrite" @select="chooseZmodem"><FileUp />{{ t("zmodemUpload") }}</ContextMenuItem>
@@ -11824,6 +12452,14 @@ function flagHintsSource(command: string): string {
       @update:open="forwardsOpen = $event"
       @error="showError($event, 'terminal')"
     />
+
+    <Dialog :open="sessionTitleDialogOpen" @update:open="(open) => { if (!open) sessionTitleDialogOpen = false; }">
+      <DialogContent class="modal small-modal" @escape-key-down.prevent>
+        <header><DialogTitle>{{ t("sessionTitleRename") }}</DialogTitle><button :title="t('close')" :aria-label="t('close')" class="icon-button" @click="sessionTitleDialogOpen = false"><X /></button></header>
+        <input v-model="sessionTitleDraft" maxlength="80" autofocus :placeholder="t('sessionTitleRenamePlaceholder')" @keydown="onSessionTitleKeydown" />
+        <footer><button @click="sessionTitleDialogOpen = false">{{ t("cancel") }}</button><button class="primary-button" :disabled="!sessionTitleDraft.trim()" @click="submitSessionTitle">{{ t("confirm") }}</button></footer>
+      </DialogContent>
+    </Dialog>
 
     <Dialog :open="operationDialog === 'mkdir'" @update:open="(open) => { if (!open) operationDialog = null; }">
       <DialogContent class="modal small-modal" @escape-key-down.prevent>

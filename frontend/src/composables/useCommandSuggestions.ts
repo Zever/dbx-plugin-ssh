@@ -14,7 +14,7 @@ import { figCompletionSource, figSpecProvider } from "../lib/completion/fig/figC
 import { GeneratorScheduler } from "../lib/completion/fig/generatorScheduler";
 import { resolveCompletionKey, type CompletionKeyboardState } from "../lib/completion/keyboard";
 import { withShellBuiltinsSource, detectShellKind } from "../lib/completion/shell/shellBuiltins";
-import { createTerminalShellSniffer } from "../lib/completion/shell/shellSniff";
+import { createEraseShellKindSniffer, createTerminalShellSniffer } from "../lib/completion/shell/shellSniff";
 import { createEngineRunner } from "../lib/completion/worker/engineRunner";
 import { withDescriptionOverlay } from "../lib/completion/i18n/descriptionOverlay";
 import { pluginStore, loadCompletionEngine } from "../lib/pluginStore";
@@ -41,12 +41,18 @@ export function useCommandSuggestions(options: {
   isTerminalTransferBusy: () => boolean;
   commandHistory: Ref<string[]>;
   quickCommands: Ref<QuickCommand[]>;
+  /** 命令 → 累计执行次数（可选）：建议按使用频次加分（fork 0.1.9 口径）。 */
+  commandHistoryCounts?: Ref<Record<string, number>>;
   suggestionsEnabledState: Ref<boolean>;
   suggestionMinCharsState: Ref<number>;
   suggestionMaxCharsState: Ref<number>;
   terminalCwd: Ref<string>;
   session: Ref<{ sessionId?: string } | undefined>;
   getSessionId: () => string;
+  /** 当前 SSH 会话 id（分屏激活时返回 undefined，generator 目标随之关闭）。 */
+  getSshSessionId?: () => string | undefined;
+  /** 命令运行中门（分屏激活时切到窗格上下文）；缺省沿用 commandRunning。 */
+  isCommandRunning?: () => boolean;
   getLocalSessionId: () => string | undefined;
   persistCommandHistory: () => void;
   /** Warp 式 history 面板开启时，锚点同步帧连带刷新面板锚点。 */
@@ -70,6 +76,7 @@ export function useCommandSuggestions(options: {
   isInteractivePromptPending: () => boolean;
 }) {
   const { terminal: terminalGet, terminalCwd, getTerminalHost, sendTerminalBytes, getPendingTerminalInput, setPendingTerminalInput, commandRunning, isTerminalTransferBusy, commandHistory, quickCommands, suggestionsEnabledState, suggestionMinCharsState, suggestionMaxCharsState, session, getSessionId, getLocalSessionId, getLocalShellEraseKind, persistCommandHistory, isHistoryPanelOpen, syncHistoryPanelAnchor, updateHistoryPanelFilter, pushTerminalCommandHistory, inlineGhostActive, isInteractivePromptPending } = options;
+  const commandBusy = () => (options.isCommandRunning ? options.isCommandRunning() : commandRunning.value);
 
 // 浮层光标锚点（issue #120，.xterm-screen 原点 + 渲染尺寸/DOM 实测兜底）下沉
 // useTerminalSuggestionAnchor；Windows shell 提示符采样（shellBuiltins 兜底源
@@ -77,6 +84,8 @@ export function useCommandSuggestions(options: {
 // 依赖，状态与调度仍在本 composable。
 const { suggestionViewport, readTerminalCellFrame, readTerminalSuggestionAnchor } = useTerminalSuggestionAnchor({ terminal: terminalGet, getTerminalHost });
 const sniffTerminalShell = createTerminalShellSniffer(terminalGet);
+// 整行替换擦除分支（#378）：Windows 采样 + POSIX 形态 + 程序名兜底。
+const eraseShellKind = createEraseShellKindSniffer(terminalGet, getLocalShellEraseKind);
 
 // 命令输入建议浮层（P1-1）运行时状态：条目/选中项/光标锚点与抑制门锁存。
 // 开关与长度上下限的权威值在上方 suggestions*State（sidecar 偏好）。
@@ -130,7 +139,7 @@ const completionScheduler = new GeneratorScheduler({
   // 执行面在目标机（completion/execute），collect 维持主线程直引单例。
   collect: (request) => figCompletionSource.collectGenerators(request),
   target: () => {
-    const sshSessionId = session.value?.sessionId;
+    const sshSessionId = options.getSshSessionId ? options.getSshSessionId() : session.value?.sessionId;
     if (sshSessionId) return { kind: "ssh", sessionId: sshSessionId };
     const localSessionId = getLocalSessionId();
     if (localSessionId) return { kind: "local", sessionId: localSessionId };
@@ -230,7 +239,7 @@ function activateCompletion(index: number) {
  *  传输占用都在此核对。任一不满足 → 不做本地替换，把 Tab 交还 shell。 */
 function completionAcceptAllowed(): boolean {
   if (options.isInputLineTrusted?.() === false) return false;
-  if (commandRunning.value || isTerminalTransferBusy()) return false;
+  if (commandBusy() || isTerminalTransferBusy()) return false;
   if (completionSessionSnapshot !== getSessionId()) return false;
   return completionLineSnapshot === getPendingTerminalInput();
 }
@@ -329,7 +338,7 @@ const completionController = new CompletionController({
     completionInputAllowed &&
     options.isInputLineTrusted?.() !== false &&
     !isTerminalTransferBusy() &&
-    !commandRunning.value,
+    !commandBusy(),
   generators: completionGeneratorChannel,
   onResponse: handleCompletionResponse,
   onAcceptEdit: (edit: CompletionEdit) => {
@@ -398,7 +407,7 @@ const suggestionBlocklist = ref(loadSuggestionBlocklist());
 function runSuggestionSearch(query: string): CommandSuggestion[] {
   const bounds = suggestionSearchBounds();
   const blocklisted = new Set(suggestionBlocklist.value);
-  return searchCommands(query, { history: commandHistory.value, quickCommands: quickCommands.value }, { ...bounds, limit: 12 })
+  return searchCommands(query, { history: commandHistory.value, quickCommands: quickCommands.value, historyCounts: options.commandHistoryCounts?.value ?? {} }, { ...bounds, limit: 12 })
     .filter((item) => !blocklisted.has(item.command));
 }
 
@@ -563,18 +572,16 @@ function handleSuggestionKey(event: KeyboardEvent): boolean {
 }
 
 /** 把当前输入行替换为建议命令（readline 清行后重新写入）。清行字节按 shell
- *  行编辑能力选择（issue #317）：POSIX/未知 shell 用 Ctrl+U（\u0015，bash/
- *  zsh/busybox/fish 均默认绑定为删至行首）；Windows PowerShell 的 PSReadLine
- *  Windows 编辑模式不绑定 Ctrl+U、cmd 的 cooked 行编辑同样不认它——那里
- *  Ctrl+U 是 no-op，替换文本会追加到现有行上（上下键切历史越拼越乱），
- *  改用 Ctrl+Home+Ctrl+End（PSReadLine Windows 模式默认绑定，与模型无关地
- *  清整行）或按模型长度退格（cmd）。pendingTerminalInput 是纯键入模型，Tab
- *  补全/历史展开等回显改写不进模型，按模型长度退格会擦不干净或擦过头——
- *  Ctrl+U 让远端 readline 自己删，天然与屏幕一致（issue #169），仅在不认
- *  Ctrl+U 的 shell 上退化到模型。 */
+ *  行编辑能力选择（issue #317）：POSIX/未知 shell 用 Ctrl+U（\u0015）；而
+ *  Windows PSReadLine/cmd cooked 不认 Ctrl+U——单发会追加，改用
+ *  Ctrl+Home+Ctrl+End 或模型退格（cmd）。采样判出 POSIX 提示符（含本地
+ *  PowerShell/cmd 里进入的 wsl/bash，issue #378）时固定走 Ctrl+U、跳过
+ *  程序名兜底。pendingTerminalInput 是纯键入模型（Tab 补全/历史展开等回显
+ *  改写不进模型，按模型长度退格会擦不干净或擦过头）——Ctrl+U 让远端
+ *  readline 自己删，天然与屏幕一致（issue #169）。 */
 function replaceTerminalLineWith(nextLine: string, pressEnter: boolean) {
   if (!terminalGet()) return;
-  const erase = terminalLineEraseSequence(sniffTerminalShell() ?? getLocalShellEraseKind(), getPendingTerminalInput().length);
+  const erase = terminalLineEraseSequence(eraseShellKind(), getPendingTerminalInput().length);
   const payload = erase + nextLine + (pressEnter ? "\r" : "");
   setPendingTerminalInput(pressEnter ? "" : nextLine);
   if (pressEnter) {
